@@ -108,30 +108,59 @@ pub fn floats(v: Option<&str>) -> Option<Vec<f64>> {
     s.split_whitespace().map(|t| t.parse::<f64>().ok()).collect()
 }
 
-/// One element: its tag, its attributes, and how deep it sits in the document.
+/// One element: its tag, its attributes, how deep it sits in the document, and where its content
+/// is. The content range is empty for a self-closing element and runs to the end of the text when
+/// the document stops before the element closes.
 #[derive(Debug, Clone)]
 pub struct Elem {
     pub name: String,
     pub attrs: Vec<(String, String)>,
     pub depth: usize,
+    pub content_start: usize,
+    pub content_end: usize,
 }
 
 impl Elem {
     pub fn attr(&self, name: &str) -> Option<&str> {
         self.attrs.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
     }
+
+    /// All the text inside the element, tags dropped: what `"".join(e.itertext())` collects.
+    /// Entities are resolved, as `ElementTree` does when it fills `e.text`.
+    pub fn text(&self, xml: &str) -> String {
+        let mut out = String::new();
+        let mut inside_tag = false;
+        for c in xml[self.content_start..self.content_end].chars() {
+            match c {
+                '<' => inside_tag = true,
+                '>' => inside_tag = false,
+                _ if !inside_tag => out.push(c),
+                _ => {}
+            }
+        }
+        unescape(&out)
+    }
+
+    /// The text before the element's first child, which is exactly what `ElementTree` puts in
+    /// `e.text` — not everything below it. `<Dimension Name="D1">0.005</Dimension>` gives `0.005`.
+    pub fn head_text(&self, xml: &str) -> String {
+        let body = &xml[self.content_start..self.content_end];
+        let cut = body.find('<').unwrap_or(body.len());
+        unescape(&body[..cut])
+    }
 }
 
-/// Every element in document order, with its depth.
+/// Every element in document order, with its depth and the range of its content.
 ///
-/// A self-closing tag takes no depth. An end tag unwinds the stack to its own name, so unbalanced
-/// markup cannot make later elements look deeper than they are. Declarations (`<?xml`), comments
-/// (`<!--`), doctypes (`<!DOCTYPE`) and any text between tags are skipped; a `>` inside a comment
-/// or a doctype's internal subset ends the skip early, which no SolidWorks stream is known to hit.
+/// A self-closing tag takes no depth and no content. An end tag unwinds the stack to its own name,
+/// so unbalanced markup cannot make later elements look deeper than they are. Declarations
+/// (`<?xml`), comments (`<!--`), doctypes (`<!DOCTYPE`) and any text between tags are skipped; a
+/// `>` inside a comment or a doctype's internal subset ends the skip early, which no SolidWorks
+/// stream is known to hit.
 pub fn elements(xml: &str) -> Vec<Elem> {
     let b = xml.as_bytes();
     let mut out: Vec<Elem> = Vec::new();
-    let mut stack: Vec<String> = Vec::new();
+    let mut stack: Vec<(String, usize)> = Vec::new();
     let mut i = 0;
     while i < b.len() {
         if b[i] != b'<' {
@@ -166,22 +195,35 @@ pub fn elements(xml: &str) -> Vec<Elem> {
         let self_closed = !closing && inner.trim_end().ends_with('/');
         let name = raw_name.rsplit(':').next().unwrap_or("").to_string();
         if closing {
-            match stack.iter().rposition(|p| *p == name) {
-                Some(at) => stack.truncate(at),
-                // An end tag with no open partner: `ElementTree` would refuse the document. Close
-                // the innermost element instead, so it cannot leave later elements too deep.
-                None => {
-                    stack.pop();
-                }
+            // Everything the end tag closes — its own element, or the innermost one when the name
+            // has no partner (`ElementTree` would refuse the document) — ends where the tag begins.
+            let cut = match stack.iter().rposition(|(p, _)| *p == name) {
+                Some(at) => at,
+                None => stack.len().saturating_sub(1),
+            };
+            while stack.len() > cut {
+                let (_, at) = stack.pop().expect("the stack holds cut entries");
+                out[at].content_end = i;
             }
         } else if !name.is_empty() {
             let attrs = parse_attrs(&body[raw_name.len()..]);
-            out.push(Elem { name: name.clone(), attrs, depth: stack.len() });
+            let at = out.len();
+            out.push(Elem {
+                name: name.clone(),
+                attrs,
+                depth: stack.len(),
+                content_start: (j + 1).min(b.len()),
+                content_end: (j + 1).min(b.len()),
+            });
             if !self_closed {
-                stack.push(name);
+                stack.push((name, at));
             }
         }
         i = (j + 1).min(b.len());
+    }
+    // An element the text never closes takes the rest of it.
+    for (_, at) in stack.drain(..) {
+        out[at].content_end = xml.len();
     }
     out
 }
@@ -289,6 +331,102 @@ fn children<'a>(elems: &'a [Elem], at: usize) -> impl Iterator<Item = &'a Elem> 
         .map(move |k| &elems[k])
         .take_while(move|e| e.depth > depth)
         .filter(move|e| e.depth == depth + 1)
+}
+
+/// Entries that are always present and are not modelling features (port of `_SYSTEM_TYPES`).
+const SYSTEM_TYPES: &[&str] = &[
+    "Annotations", "Surface Bodies", "Solid Bodies", "SOLIDWORKS Materials", "Ambient",
+    "Directional", "Notes", "Markups", "Equations", "Exploded Views", "Sensors", "Favorites",
+    "History", "Selection Sets", "Lights, Cameras and Scene", "Design Binder", "Comments",
+    "ConfigurationManager", "Mates", "Point Light", "Spot Light", "Camera", "Origin",
+    "Live Section Planes", "MateGroup",
+];
+
+/// The three planes every document carries, which are not a user's feature (port of
+/// `_STANDARD_PLANES`).
+const STANDARD_PLANES: &[&str] = &["front plane", "top plane", "right plane"];
+
+const MAX_FEATURES: usize = 5000;
+
+/// One entry of a document's own feature tree, as `KeyWords` writes it (port of `model.Feature`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Feature {
+    pub id: i64,
+    pub name: String,
+    pub kind: String,
+    pub ftype: String,
+    pub consumes: Vec<i64>,
+    pub dimensions: Vec<(String, String)>,
+}
+
+/// What a document's `KeyWords` stream says: its features in creation order, its configuration
+/// names, and its material — port of `model.parse_keywords`.
+///
+/// The stream lists a document's own features, and in an assembly also each placed component
+/// (written with a `Type` of `"<name>-"`), which is why that shape is dropped rather than turned
+/// into a feature that never existed.
+pub fn parse_keywords(xml: &str) -> (Vec<Feature>, Vec<String>, Option<String>) {
+    let elems = elements(xml);
+    let Some(root_at) = elems.iter().position(|e| e.depth == 0) else {
+        return (Vec::new(), Vec::new(), None);
+    };
+    let mut feats: Vec<Feature> = Vec::new();
+    let mut configs: Vec<String> = Vec::new();
+    let mut material: Option<String> = None;
+    // The root's direct children, with their indices: a feature's `Dimension` children are one
+    // level below them.
+    let root_depth = elems[root_at].depth;
+    let kids: Vec<(usize, &Elem)> = (root_at + 1..elems.len())
+        .map(|k| (k, &elems[k]))
+        .take_while(|(_, e)| e.depth > root_depth)
+        .filter(|(_, e)| e.depth == root_depth + 1)
+        .collect();
+    for (at, e) in kids {
+        let name = e.attr("Name").unwrap_or("");
+        if e.name == "Configuration" {
+            configs.push(name.to_string());
+            if let Some(mat) = e.attr("Material") {
+                if material.is_none() && !mat.is_empty() && !mat.contains("not specified") {
+                    material = Some(mat.to_string());
+                }
+            }
+            continue;
+        }
+        let ftype = e.attr("Type").unwrap_or(&e.name).to_string();
+        if SYSTEM_TYPES.contains(&ftype.as_str()) || name.ends_with("___EndTag___") {
+            continue;
+        }
+        if ftype.eq_ignore_ascii_case("plane")
+            && STANDARD_PLANES.iter().any(|p| name.eq_ignore_ascii_case(p))
+        {
+            continue;
+        }
+        // In an assembly each placed component is listed with a type of "<name>-".
+        if ftype.ends_with('-') && name.starts_with(&*ftype) {
+            continue;
+        }
+        let id = e.attr("id").and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(0);
+        let consumes = (e.attr("DissectableChildren").unwrap_or(""))
+            .split_whitespace()
+            .filter(|c| !c.is_empty() && c.chars().all(|ch| ch.is_ascii_digit()))
+            .filter_map(|c| c.parse::<i64>().ok())
+            .collect();
+        let mut dimensions: Vec<(String, String)> = Vec::new();
+        for d in children(&elems, at).filter(|d| d.name == "Dimension") {
+            let dn = d.attr("Name").unwrap_or("").to_string();
+            let value = d.head_text(xml);
+            match dimensions.iter_mut().find(|(k, _)| *k == dn) {
+                Some(slot) => slot.1 = value,
+                None => dimensions.push((dn, value)),
+            }
+        }
+        feats.push(Feature { id, name: name.to_string(), kind: e.name.clone(), ftype, consumes, dimensions });
+        if feats.len() >= MAX_FEATURES {
+            break;
+        }
+    }
+    feats.sort_by_key(|f| f.id);
+    (feats, configs, material)
 }
 
 /// The component tree of an assembly's `COMPINSTANCETREE` text.
@@ -414,5 +552,50 @@ mod tests {
         assert_eq!(e.len(), 2, "the stray end tag is not an element of its own");
         assert_eq!(e[1].depth, 0, "it closes the innermost open element instead");
         assert_eq!(e[1].attr("att"), Some("1"));
+    }
+
+    #[test]
+    fn keywords_list_features_configurations_and_drop_the_furniture() {
+        let xml = r#"<KeyWords>
+  <Configuration Name="Default" Material="steel"/>
+  <Configuration Name="Thin" Material="Material not specified"/>
+  <Feature id="3" Name="Boss-Extrude" Type="Extrusion" DissectableChildren="1 2 x"><Dimension Name="D1">0.005</Dimension></Feature>
+  <Feature id="2" Name="Front Plane" Type="Plane"/>
+  <Feature id="9" Name="History" Type="History"/>
+  <Feature id="10" Name="Bracket-1" Type="Bracket-"/>
+  <Feature id="11" Name="note___EndTag___" Type="Annotation"/>
+  <Sketch id="1" Name="Sketch1"><Dimension Name="D1">1</Dimension></Sketch>
+</KeyWords>"#;
+        let (feats, configs, material) = parse_keywords(xml);
+        assert_eq!(configs, ["Default", "Thin"], "every configuration, in order");
+        assert_eq!(material.as_deref(), Some("steel"), "the first configuration that names one");
+        let ids: Vec<i64> = feats.iter().map(|f| f.id).collect();
+        assert_eq!(
+            ids,
+            [1, 3],
+            "sorted by id; the standard plane, the system entry, the placement and the end marker are not features"
+        );
+        assert_eq!(feats[1].ftype, "Extrusion");
+        assert_eq!(feats[1].kind, "Feature", "the tag and the type are kept apart");
+        assert_eq!(feats[1].consumes, [1, 2], "`x` is not a child id");
+        assert_eq!(feats[0].kind, "Sketch");
+        assert_eq!(feats[0].dimensions, vec![("D1".to_string(), "1".to_string())]);
+    }
+
+    #[test]
+    fn a_type_falls_back_to_the_tag_and_an_unreadable_id_is_zero() {
+        let (feats, _, _) = parse_keywords(r#"<k><Feature id="abc" Name="Odd" Type="Fillet"/></k>"#);
+        assert_eq!((feats[0].id, feats[0].ftype.as_str()), (0, "Fillet"));
+        let (feats, _, _) = parse_keywords("<k><Mirror Name=\"Mirror1\"/></k>");
+        assert_eq!((feats[0].id, feats[0].ftype.as_str(), feats[0].kind.as_str()), (0, "Mirror", "Mirror"));
+        assert_eq!(parse_keywords("").0.len(), 0, "no text, no features");
+    }
+
+    #[test]
+    fn element_text_stops_at_the_first_child_as_element_text_does() {
+        let doc = "<a>head<b>inner</b>tail</a>";
+        let e = elements(doc);
+        assert_eq!(e[0].head_text(doc), "head");
+        assert_eq!(e[0].text(doc), "headinnertail");
     }
 }

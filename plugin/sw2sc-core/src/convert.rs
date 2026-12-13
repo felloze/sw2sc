@@ -339,10 +339,9 @@ pub fn split_props(custom: &[(String, String)]) -> (Value, Value) {
     (Value::Object(meta), Value::Object(free))
 }
 
-/// What a referenced file contributes without a KeyWords read: its custom properties and the
-/// version that saved it. `material`, `configurations` and the feature tree of
-/// `_source_meta` still wait on `parse_keywords`.
-fn file_meta(sw: &SwFile) -> (Vec<(String, String)>, String) {
+/// What a referenced file contributes: its custom properties, the version that saved it, its
+/// material, its configuration names and its own feature tree (`_source_meta`'s inputs).
+fn file_meta(sw: &SwFile) -> (Vec<(String, String)>, String, Option<String>, Vec<String>, Vec<crate::model::Feature>) {
     let custom = sw
         .xml(crate::props::CUSTOM_STREAM)
         .map(|x| crate::props::from_custom_xml(&x))
@@ -352,7 +351,74 @@ fn file_meta(sw: &SwFile) -> (Vec<(String, String)>, String) {
         .and_then(|x| crate::model::root_attr(&x, "swVersion"))
         .or_else(|| sw.xml("swXmlContents/Features").and_then(|x| crate::model::root_attr(&x, "swVersion")))
         .unwrap_or_default();
-    (custom, version)
+    let (feats, configs, material) = sw
+        .xml(KEYWORDS_STREAM)
+        .map(|x| crate::model::parse_keywords(&x))
+        .unwrap_or_else(|| (Vec::new(), Vec::new(), None));
+    (custom, version, material, configs, feats)
+}
+
+pub const KEYWORDS_STREAM: &str = "swXmlContents/KeyWords";
+/// The cap on one metadata value, and the step it is cut by when exceeded — `_source_meta`.
+const MAX_VALUE_BYTES: usize = 60 * 1024;
+
+/// A document's feature tree as it is written into a component's metadata: name, kind and what it
+/// consumes, and nothing that was not read from the file.
+pub fn feature_list(feats: &[crate::model::Feature]) -> Vec<Value> {
+    feats
+        .iter()
+        .map(|f| {
+            let mut v = json!({"id": f.id, "name": f.name, "type": f.ftype});
+            if !f.consumes.is_empty() {
+                v["consumes"] = json!(f.consumes);
+            }
+            if !f.dimensions.is_empty() {
+                let mut dims = serde_json::Map::new();
+                for (k, v) in &f.dimensions {
+                    dims.insert(k.clone(), json!(v));
+                }
+                v["dimensions"] = Value::Object(dims);
+            }
+            v
+        })
+        .collect()
+}
+
+/// The metadata the reference writes for a document, shortened until it fits the value cap.
+/// Port of `_source_meta`, including the way it drops the tail of the tree rather than each
+/// feature's detail, and warns once per cut.
+fn source_meta(
+    rep: &mut Report,
+    doc_name: &str,
+    file: &str,
+    configuration: &str,
+    version: &str,
+    container: &str,
+    material: Option<&str>,
+    configs: &[String],
+    feats: &[crate::model::Feature],
+) -> Value {
+    let mut info = json!({
+        "source_file": file, "configuration": configuration,
+        "solidworks_version": version, "container": container,
+    });
+    if let Some(m) = material {
+        info["material"] = json!(m);
+    }
+    if !configs.is_empty() {
+        info["configurations"] = json!(&configs[..configs.len().min(256)]);
+    }
+    let mut list = feature_list(feats);
+    while !list.is_empty() && serde_json::to_string(&list).map(|s| s.len()).unwrap_or(0) > MAX_VALUE_BYTES {
+        let keep = list.len() * 3 / 4;
+        list.truncate(keep);
+        rep.item("info", "Feature tree truncated", doc_name,
+                 &format!("the tree was cut to {} entries (metadata size limit)", keep), "meta_truncated");
+    }
+    if !list.is_empty() {
+        info["features"] = json!(list);
+    }
+    info
 }
 
 /// An assembly as SolidCraft design JSON: one component per definition, one occurrence per
@@ -392,21 +458,34 @@ pub fn convert_assembly(
     let mut design = json!({
         "format": FORMAT, "name": name, "units": "mm", "params": [], "features": [],
         "components": [], "occurrences": [],
-        "metadata": {METADATA_KEY: {"converter": format!("sw2sc {} (plugin)", VERSION.trim()), "file": file_name}},
+        "metadata": {METADATA_KEY: {"converter": format!("sw2sc {} (plugin)", VERSION.trim())}},
     });
 
     // The assembly's own properties go on the design, as `solidcraft.convert` does: well-known
     // ones as design metadata, the rest under the converter's namespace.
-    let (top_custom, top_version) = file_meta(sw);
+    let (top_custom, top_version, top_material, top_configs, top_feats) = file_meta(sw);
     let (top_meta, top_free) = split_props(&top_custom);
     if let Some(o) = top_meta.as_object() {
         for (k, v) in o {
             design["metadata"][k] = v.clone();
         }
     }
-    design["metadata"][METADATA_KEY]["source_file"] = json!(file_name);
-    design["metadata"][METADATA_KEY]["solidworks_version"] = json!(top_version);
-    design["metadata"][METADATA_KEY]["container"] = json!(sw.container);
+    let top_src = source_meta(
+        &mut rep,
+        name,
+        crate::model::base_name(file_name),
+        top_configs.first().map(|s| s.as_str()).unwrap_or(""),
+        &top_version,
+        sw.container,
+        top_material.as_deref(),
+        &top_configs,
+        &top_feats,
+    );
+    if let Some(o) = top_src.as_object() {
+        for (k, v) in o {
+            design["metadata"][METADATA_KEY][k] = v.clone();
+        }
+    }
     if let Some(o) = top_free.as_object() {
         if !o.is_empty() {
             design["metadata"][METADATA_KEY]["properties"] = Value::Object(o.clone());
@@ -460,14 +539,14 @@ pub fn convert_assembly(
                 let mut comp_meta = serde_json::Map::new();
                 let base = crate::model::base_name(&md.file_path).to_string();
                 let is_asm = md.doc_type.eq_ignore_ascii_case("Assembly") || base.to_lowercase().ends_with(".sldasm");
-                let mut src = json!({"document_type": md.doc_type, "source_file": base, "configuration": md.configuration});
+                let mut src = Value::Object(serde_json::Map::new());
                 if !base.is_empty() {
                     match read_file!(&base) {
                         Some(bytes) => {
                             definitions_read += 1;
                             match SwFile::from_bytes(&base, &bytes) {
                                 Ok(doc) => {
-                                    let (custom, version) = file_meta(&doc);
+                                    let (custom, version, material, configs, feats) = file_meta(&doc);
                                     let (meta, free) = split_props(&custom);
                                     if let Some(o) = meta.as_object() {
                                         for (k, v) in o {
@@ -479,21 +558,28 @@ pub fn convert_assembly(
                                             comp["properties"] = Value::Object(o.clone());
                                         }
                                     }
-                                    src["solidworks_version"] = json!(version);
-                                    src["container"] = json!(doc.container);
+                                    src = source_meta(
+                                        &mut rep, &short, &base, &md.configuration, &version,
+                                        doc.container, material.as_deref(), &configs, &feats,
+                                    );
+                                    // A subassembly's structure is already in this tree: its file is
+                                    // read for metadata and then dropped, so only parts hold memory.
+                                    if is_asm {
+                                        cache.remove(&base);
+                                    } else {
+                                        part_files.insert(cid, (base.clone(), short.clone()));
+                                    }
                                 }
-                                Err(e) => rep.item("degraded", "Referenced file unreadable", &short, &e.0, "unreadable"),
-                            }
-                            // A subassembly's structure is already in this tree: its file is read
-                            // for properties and then dropped, so only parts hold memory.
-                            if is_asm {
-                                cache.remove(&base);
-                            } else {
-                                part_files.insert(cid, (base.clone(), short.clone()));
+                                Err(e) => {
+                                    cache.remove(&base);
+                                    rep.item("degraded", "Referenced file unreadable", &short, &e.0, "unreadable");
+                                    src = json!({"source_file": base, "configuration": md.configuration});
+                                }
                             }
                         }
                         None => {
                             definitions_missing += 1;
+                            src = json!({"source_file": base, "configuration": md.configuration});
                             rep.item(
                                 "degraded",
                                 if is_asm { "Subassembly file not found" } else { "Referenced file not found" },
@@ -504,10 +590,10 @@ pub fn convert_assembly(
                         }
                     }
                 }
+                src["document_type"] = json!(md.doc_type);
                 if md.bbox.len() == 6 {
                     src["bounding_box_mm"] = json!(md.bbox.iter().map(|v| (v * 1000.0 * 1e6).round() / 1e6).collect::<Vec<_>>());
                 }
-                src["not_migrated"] = json!(["material", "configurations", "feature tree"]);
                 comp_meta.insert(METADATA_KEY.into(), src);
                 comp["metadata"] = Value::Object(comp_meta);
                 components.insert(cid, comp);
@@ -735,6 +821,37 @@ mod tests {
         assert!((m[0][0] * m[0][0] + m[0][1] * m[0][1] + m[0][2] * m[0][2] - 1.0).abs() < 1e-12);
         assert_eq!(m[3], noisy[3], "the translation is left alone");
         assert_eq!(orthonormalise(&[[0.0; 4]; 4])[0], [0.0, 0.0, 0.0, 0.0], "a zero axis stays zero");
+    }
+
+    #[test]
+    fn a_tree_too_big_for_the_value_budget_is_cut_from_the_tail() {
+        // 400 features with names long enough to pass 60 KiB, so the cut has to happen.
+        let feats: Vec<crate::model::Feature> = (0..400)
+            .map(|i| crate::model::Feature {
+                id: i,
+                name: "a-fairly-long-feature-name".repeat(3),
+                kind: "Feature".into(),
+                ftype: "Extrusion".into(),
+                consumes: vec![1, 2],
+                dimensions: vec![("D1".into(), "0.00123456789".into())],
+            })
+            .collect();
+        let mut rep = Report::default();
+        let meta = source_meta(&mut rep, "Part A", "part.SLDPRT", "Default", "14000", "v2015", None, &[], &feats);
+        let kept = meta["features"].as_array().unwrap().len();
+        assert!(kept < 400, "the tail is dropped, not each entry's detail: {kept} of 400 kept");
+        assert!(serde_json::to_string(&meta["features"]).unwrap().len() <= MAX_VALUE_BYTES);
+        assert!(rep.items.iter().any(|(_, t, ..)| t == "Feature tree truncated"));
+        // A small tree is written whole, with its material and configurations, and warns for nothing.
+        let mut rep = Report::default();
+        let small = source_meta(
+            &mut rep, "Part B", "p.SLDPRT", "", "", "",
+            Some("steel"), &["Default".to_string()], &feats[..3],
+        );
+        assert_eq!(small["features"].as_array().unwrap().len(), 3);
+        assert_eq!(small["material"], json!("steel"));
+        assert_eq!(small["configurations"], json!(["Default"]));
+        assert!(!rep.items.iter().any(|(_, t, ..)| t == "Feature tree truncated"));
     }
 
     #[test]
