@@ -216,9 +216,407 @@ pub fn renumbered_features(built: &Value, base_id: i64) -> Vec<Value> {
     feats_out
 }
 
+/// SolidCraft's `Mat`: the images of X, Y, Z and the translation, as columns (`m[col][row]`), in
+/// millimetres. Port of `_matrix` in `solidcraft.py`.
+pub type Mat = [[f64; 4]; 4];
+
+pub const IDENTITY: Mat = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+
+/// The 16 stored numbers (metres) as a SolidCraft placement. Anything but 16 numbers is the
+/// identity: the instance is placed, but not where the file says.
+pub fn matrix(t: &[f64]) -> Mat {
+    if t.len() != 16 {
+        return IDENTITY;
+    }
+    let mut m = [[0.0; 4]; 4];
+    for c in 0..3 {
+        for r in 0..4 {
+            m[c][r] = t[4 * c + r];
+        }
+        m[c][3] = 0.0;
+    }
+    m[3] = [t[12] * 1000.0, t[13] * 1000.0, t[14] * 1000.0, 1.0];
+    m
+}
+
+/// A rigid placement: finite, unit-length orthogonal axes, right-handed, translation in range.
+pub fn is_placement(m: &Mat) -> bool {
+    let ax: [&[f64]; 3] = [&m[0][..3], &m[1][..3], &m[2][..3]];
+    let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+    m.iter().all(|r| r.iter().all(|v| v.is_finite()))
+        && ax.iter().all(|a| (dot(a, a) - 1.0).abs() < 1e-6)
+        && dot(ax[0], ax[1]).abs() < 1e-6
+        && dot(ax[0], ax[2]).abs() < 1e-6
+        && dot(ax[1], ax[2]).abs() < 1e-6
+        && dot(&cross(ax[0], ax[1]), ax[2]) > 0.0
+        && m[3][..3].iter().all(|v| v.abs() <= 1e9)
+}
+
+fn cross(a: &[f64], b: &[f64]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+/// Re-orthonormalise a nearly-rigid rotation (stored values carry float noise). Gram-Schmidt on
+/// X then Y, Z rebuilt from the two, translation kept. Port of `_orthonormalise`.
+pub fn orthonormalise(m: &Mat) -> Mat {
+    let norm = |v: [f64; 3]| {
+        let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        let d = if n == 0.0 { 1.0 } else { n };
+        [v[0] / d, v[1] / d, v[2] / d]
+    };
+    let x = norm([m[0][0], m[0][1], m[0][2]]);
+    let y0 = [m[1][0], m[1][1], m[1][2]];
+    let d = x[0] * y0[0] + x[1] * y0[1] + x[2] * y0[2];
+    let y = norm([y0[0] - d * x[0], y0[1] - d * x[1], y0[2] - d * x[2]]);
+    let z = cross(&x, &y);
+    [[x[0], x[1], x[2], 0.0], [y[0], y[1], y[2], 0.0], [z[0], z[1], z[2], 0.0], m[3]]
+}
+
+pub fn matrix_json(m: &Mat) -> Value {
+    json!(m.iter().map(|c| json!(c.to_vec())).collect::<Vec<_>>())
+}
+
+/// How deep a subassembly may nest, how many placements a design may hold, and how many times the
+/// queue and the hidden-path walk may spin. The caps stop a cyclic or pathological file from
+/// running the importer out of its deadline.
+const MAX_DEPTH: usize = 64;
+const MAX_OCCURRENCES: usize = 200_000;
+const MAX_QUEUE: usize = 10_000;
+const MAX_PATHS: usize = 10_000;
+
+/// An assembly as SolidCraft design JSON: one component per definition, one occurrence per
+/// placement, and every part's solid embedded as a STEP import feature in its own component.
+///
+/// Port of the assembly branch of `solidcraft.convert` (`solidcraft.py:236-399`) with
+/// `link_for=None` and `feature_tree` off: a subassembly is expanded here rather than linked to
+/// its own design, and each part contributes its saved solid, not its feature tree.
+///
+/// `load(name)` returns the bytes of a file named beside the assembly, or None. It is called once
+/// per file name; the caller decides how a file is found (the plugin asks the host, the command
+/// line reads its folder).
+pub fn convert_assembly(
+    sw: &SwFile,
+    name: &str,
+    file_name: &str,
+    with_geometry: bool,
+    load: &mut dyn FnMut(&str) -> Option<Vec<u8>>,
+) -> Result<(Value, Report), String> {
+    let mut rep = Report::default();
+    let xml = sw
+        .xml(crate::model::TREE_STREAM)
+        .ok_or_else(|| format!("{}: no assembly tree in this file", name))?;
+    let tree = crate::model::parse_tree(&xml);
+    if tree.models.is_empty() {
+        return Err(format!("{}: the assembly tree holds no definitions", name));
+    }
+    let mut next_id = 1i64;
+    // A macro, not a closure: `next_id` is read again after the last id is taken.
+    macro_rules! nid {
+        () => {{
+            let taken = next_id;
+            next_id += 1;
+            taken
+        }};
+    }
+    let mut design = json!({
+        "format": FORMAT, "name": name, "units": "mm", "params": [], "features": [],
+        "components": [], "occurrences": [],
+        "metadata": {METADATA_KEY: {"converter": format!("sw2sc {} (plugin)", VERSION.trim()), "file": file_name}},
+    });
+
+    let mut comp_of: HashMap<String, i64> = HashMap::new();
+    comp_of.insert(tree.root.clone(), 0);
+    let mut components: std::collections::BTreeMap<i64, Value> = std::collections::BTreeMap::new();
+    let mut part_files: std::collections::BTreeMap<i64, (String, String)> = std::collections::BTreeMap::new();
+    let mut hidden: Vec<(i64, i64)> = Vec::new();
+    let mut cache: HashMap<String, Option<Vec<u8>>> = HashMap::new();
+    // One host call per file name, kept for the geometry pass. A macro so `cache` is not held
+    // borrowed while the tree is walked.
+    macro_rules! read_file {
+        ($n:expr) => {{
+            let want: &str = $n;
+            match cache.get(want) {
+                Some(hit) => hit.clone(),
+                None => {
+                    let got = load(want);
+                    cache.insert(want.to_string(), got.clone());
+                    got
+                }
+            }
+        }};
+    }
+    let mut definitions_read = 0;
+    let mut definitions_missing = 0;
+
+    // A definition's component, made once: a part used four times is one component placed four
+    // times, which is what SolidCraft's Browser and bill of materials want.
+    macro_rules! component_for {
+        ($mid:expr, $parent:expr) => {{
+            let mid: &str = $mid;
+            let md = match tree.get(mid) {
+                Some(m) => m,
+                None => return Err(format!("{}: the tree points at a missing definition", name)),
+            };
+            if let Some(seen) = comp_of.get(mid) {
+                *seen
+            } else {
+                let cid = nid!();
+                comp_of.insert(mid.to_string(), cid);
+                let short = if md.file_path.is_empty() {
+                    md.name.clone()
+                } else {
+                    crate::model::document_name(&md.file_path)
+                };
+                let mut comp = json!({"id": cid, "name": short, "parent": $parent});
+                let base = crate::model::base_name(&md.file_path).to_string();
+                // A subassembly's structure is already in this tree, and embedding its parts means
+                // nothing else is wanted from its file: only parts cost a read.
+                let is_asm = md.doc_type.eq_ignore_ascii_case("Assembly") || base.to_lowercase().ends_with(".sldasm");
+                if !is_asm && !base.is_empty() {
+                    match read_file!(&base) {
+                        Some(_) => {
+                            definitions_read += 1;
+                            part_files.insert(cid, (base, short));
+                        }
+                        None => {
+                            definitions_missing += 1;
+                            rep.item("degraded", "Referenced file not found", &short,
+                                     "structure kept; its geometry is missing (keep the part files beside the assembly)",
+                                     "part_missing");
+                        }
+                    }
+                }
+                let mut src = json!({"document_type": md.doc_type});
+                if md.bbox.len() == 6 {
+                    src["bounding_box_mm"] = json!(md.bbox.iter().map(|v| (v * 1000.0 * 1e6).round() / 1e6).collect::<Vec<_>>());
+                }
+                comp["metadata"] = json!({METADATA_KEY: src});
+                components.insert(cid, comp);
+                cid
+            }
+        }};
+    }
+
+    let mut queue: std::collections::VecDeque<(String, i64, usize)> = std::collections::VecDeque::new();
+    queue.push_back((tree.root.clone(), 0, 0));
+    let mut expanded: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut occ_count = 0usize;
+    let mut spins = 0usize;
+    while let Some((mid, comp_id, depth)) = queue.pop_front() {
+        spins += 1;
+        if spins > MAX_QUEUE {
+            rep.item("degraded", "Assembly processing stopped", name,
+                     &format!("the tree exceeded {} placements to walk; stopped to prevent a loop", MAX_QUEUE),
+                     "queue_capped");
+            break;
+        }
+        if !expanded.insert(mid.clone()) {
+            continue;
+        }
+        if depth > MAX_DEPTH {
+            rep.item("degraded", "Assembly nested too deep", &mid,
+                     &format!("nested deeper than {} levels; stopped there", MAX_DEPTH), "too_deep");
+            continue;
+        }
+        let md = match tree.get(&mid) {
+            Some(m) => m.clone(),
+            None => continue,
+        };
+        for r in &md.refs {
+            if !tree.has(&r.model_ref) {
+                rep.item("degraded", "Instance points at a missing definition",
+                         &format!("{}<{}>", r.name, r.number), &md.name, "missing_definition");
+                continue;
+            }
+            let child_comp = component_for!(&r.model_ref, comp_id);
+            let mut m = matrix(&r.transform);
+            if !is_placement(&m) {
+                m = orthonormalise(&m);
+                if !is_placement(&m) {
+                    rep.item("degraded", "Non-rigid transform", &format!("{}<{}>", r.name, r.number),
+                             &md.name, "placed at origin");
+                    m = IDENTITY;
+                }
+            }
+            occ_count += 1;
+            if occ_count > MAX_OCCURRENCES {
+                return Err(format!("{}: too many occurrences", name));
+            }
+            let oid = nid!();
+            design["occurrences"].as_array_mut().unwrap().push(json!({
+                "id": oid, "component": child_comp, "parent": comp_id,
+                "name": format!("{}:{}", r.name, r.number), "transform": matrix_json(&m), "grounded": true,
+            }));
+            if r.suppressed {
+                rep.item("info", "Suppressed in SolidWorks", &format!("{}<{}>", r.name, r.number),
+                         &md.name, "kept hidden");
+            }
+            if r.hidden || r.suppressed {
+                hidden.push((comp_id, oid));
+            }
+            queue.push_back((r.model_ref.clone(), child_comp, depth + 1));
+        }
+    }
+    design["components"] = json!(components.values().cloned().collect::<Vec<_>>());
+
+    // SolidCraft hides by full occurrence path from the root, so one path per placement of the
+    // parent component; a hidden instance inside a subassembly placed twice is hidden twice.
+    let mut occ_into: HashMap<i64, Vec<(i64, i64)>> = HashMap::new();
+    for o in design["occurrences"].as_array().unwrap() {
+        let (oid, cid, parent) =
+            (o["id"].as_i64().unwrap(), o["component"].as_i64().unwrap(), o["parent"].as_i64().unwrap());
+        occ_into.entry(cid).or_default().push((oid, parent));
+    }
+    let mut memo: HashMap<i64, Vec<Vec<i64>>> = HashMap::new();
+    memo.insert(0, vec![vec![]]);
+    let mut out_hidden: Vec<Vec<i64>> = Vec::new();
+    for (comp_id, oid) in &hidden {
+        for p in paths_to(*comp_id, 0, &occ_into, &mut memo).iter().take(MAX_PATHS) {
+            let mut q = p.clone();
+            q.push(*oid);
+            out_hidden.push(q);
+        }
+    }
+    if !out_hidden.is_empty() {
+        design["visibility"] = json!({"hidden_occurrences": out_hidden});
+    }
+
+    let mut stats = json!({
+        "components": design["components"].as_array().unwrap().len(),
+        "occurrences": design["occurrences"].as_array().unwrap().len(),
+        "hidden": out_hidden.len(),
+        "definitions_read": definitions_read,
+        "definitions_missing": definitions_missing,
+        "parts_with_geometry": 0,
+        "faces_left_out": 0,
+    });
+    if with_geometry {
+        for (cid, (file, pname)) in part_files.iter() {
+            let bytes = match cache.get(file).and_then(|v| v.as_ref()) {
+                Some(b) => b.clone(),
+                None => continue,
+            };
+            let sw = match SwFile::from_bytes(file, &bytes) {
+                Ok(s) => s,
+                Err(e) => {
+                    rep.item("degraded", "Referenced file unreadable", pname, &e.0, "geometry_unreadable");
+                    continue;
+                }
+            };
+            let (step, warnings, left_out) = crate::step::part_to_step(&sw, pname);
+            for w in warnings.iter().filter(|w| !w.starts_with("face ")) {
+                rep.item("info", "Notes from reading the geometry", pname, w, "geometry");
+            }
+            if left_out > 0 {
+                rep.item("degraded", "Faces left out of the solid", pname,
+                         &format!("{} faces left out; the body will be open", left_out), "faces_left_out");
+                stats["faces_left_out"] = json!(stats["faces_left_out"].as_i64().unwrap_or(0) + left_out as i64);
+            }
+            if let Some(step) = step {
+                stats["parts_with_geometry"] = json!(stats["parts_with_geometry"].as_i64().unwrap_or(0) + 1);
+                design["features"].as_array_mut().unwrap().push(json!({
+                    "id": nid!(), "name": pname, "suppressed": false, "component": cid,
+                    "type": "import", "file": file, "step": step,
+                }));
+            }
+        }
+    } else {
+        rep.item("info", "Geometry not converted", name, "components hold structure only", "no_geometry");
+    }
+    design["next_id"] = json!(next_id);
+    rep.details = json!({"stats": stats});
+    rep.summary = format!(
+        "{}: {} components, {} placements, {} parts with geometry",
+        name, stats["components"], stats["occurrences"], stats["parts_with_geometry"]
+    );
+    Ok((design, rep))
+}
+
+/// Every path from the root to an occurrence of component `c`, as lists of occurrence ids.
+/// Port of the `paths_to` closure in `solidcraft.convert`: `occ_into` maps a component to its own
+/// placements `(occurrence id, component it sits in)`, so a path is built by walking up to the
+/// parent component and appending the placement. Memoized on the component, capped in depth by
+/// `MAX_DEPTH` and in width by `MAX_PATHS`, which is also what stops a component that contains
+/// itself.
+fn paths_to(
+    c: i64,
+    depth: usize,
+    occ_into: &HashMap<i64, Vec<(i64, i64)>>,
+    memo: &mut HashMap<i64, Vec<Vec<i64>>>,
+) -> Vec<Vec<i64>> {
+    if let Some(hit) = memo.get(&c) {
+        return hit.clone();
+    }
+    let mut out: Vec<Vec<i64>> = Vec::new();
+    if depth <= MAX_DEPTH {
+        for (oid, parent) in occ_into.get(&c).map(|v| v.as_slice()).unwrap_or(&[]) {
+            for mut p in paths_to(*parent, depth + 1, occ_into, memo) {
+                if out.len() >= MAX_PATHS {
+                    break;
+                }
+                p.push(*oid);
+                out.push(p);
+            }
+        }
+    }
+    memo.insert(c, out.clone());
+    out
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matrix_lays_out_columns_and_moves_metres_to_mm() {
+        let t: Vec<f64> = (1..=16).map(|v| v as f64).collect();
+        let m = matrix(&t);
+        // The stored order is four groups of four: X, Y, Z, translation. The fourth of each
+        // rotation column is not the caller's to keep, and the translation arrives in mm.
+        assert_eq!(m, [[1.0, 2.0, 3.0, 0.0], [5.0, 6.0, 7.0, 0.0], [9.0, 10.0, 11.0, 0.0],
+                       [13_000.0, 14_000.0, 15_000.0, 1.0]]);
+        assert_eq!(matrix(&[]), IDENTITY, "no numbers is no placement");
+        assert_eq!(matrix(&[1.0; 15]), IDENTITY, "15 numbers is not a matrix");
+    }
+
+    #[test]
+    fn placement_needs_a_rigid_right_handed_frame() {
+        assert!(is_placement(&IDENTITY));
+        let mut scaled = IDENTITY;
+        scaled[0][0] = 2.0;
+        assert!(!is_placement(&scaled), "a scaled rotation is not a placement");
+        let mut mirrored = IDENTITY;
+        mirrored[2][2] = -1.0;
+        assert!(!is_placement(&mirrored), "a mirror is left-handed");
+        let mut nan = IDENTITY;
+        nan[1][1] = f64::NAN;
+        assert!(!is_placement(&nan));
+        let mut far = IDENTITY;
+        far[3][0] = 1e12;
+        assert!(!is_placement(&far), "a translation beyond 1e9 mm is a bad record");
+        // A 90 degree turn about Z is rigid and right-handed.
+        let turned = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [1.0, 2.0, 3.0, 1.0]];
+        assert!(is_placement(&turned));
+    }
+
+    #[test]
+    fn orthonormalise_repairs_a_noisy_rotation_and_keeps_the_translation() {
+        // The noise SolidWorks saves: unit axes a few e-7 off, and a Z that is not quite square.
+        // Off by 1e-4: outside the 1e-6 the reference allows, inside what a repair converges on.
+        let noisy = [
+            [1.0001, 0.0002, 0.0, 0.0],
+            [-0.0003, 1.0002, 0.0, 0.0],
+            [0.0, 0.0, 0.9999, 0.0],
+            [10.0, -20.0, 30.0, 1.0],
+        ];
+        assert!(!is_placement(&noisy), "as stored it fails the unit-length test");
+        let m = orthonormalise(&noisy);
+        assert!(is_placement(&m), "re-orthonormalised it is a placement");
+        assert!((m[0][0] * m[0][0] + m[0][1] * m[0][1] + m[0][2] * m[0][2] - 1.0).abs() < 1e-12);
+        assert_eq!(m[3], noisy[3], "the translation is left alone");
+        assert_eq!(orthonormalise(&[[0.0; 4]; 4])[0], [0.0, 0.0, 0.0, 0.0], "a zero axis stays zero");
+    }
 
     #[test]
     fn mirror_and_pattern_feature_references_follow_the_renumbering() {

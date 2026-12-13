@@ -21,6 +21,11 @@
         "input_schema": {
           "type": "object",
           "properties": {
+            "probe_files": {
+              "type": "boolean",
+              "title": "Report what files the host lets it read, without converting",
+              "default": false
+            },
             "probe_outside": {
               "type": "boolean",
               "title": "Also ask for a path outside the opened file's folder",

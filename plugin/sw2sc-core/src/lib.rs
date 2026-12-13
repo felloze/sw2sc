@@ -5,6 +5,7 @@
 pub mod cfb;
 pub mod swfile;
 pub mod archive;
+pub mod model;
 pub mod design;
 pub mod features;
 pub mod pyfmt;

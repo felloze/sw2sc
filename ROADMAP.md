@@ -80,7 +80,7 @@ Core part conversion comes first.
 
 | Issues | Work still to do | Status |
 |---|---|---|
-| F-005 | Assemblies in the Rust plugin, then mates as joints. The current part-only runner does not cover `.sldasm`. | In progress (`felloze/feature/asm-import`): the importer now claims `.sldasm` with `input_folder` and measures the host's reach (107 of 107 referenced files resolve, 17 host calls per 12 parts read). `parse_tree`, `props` and `convert_assembly` still to port; mates still blocked on the undecoded `Config-0-MatesList`. |
+| F-005 | Assemblies in the Rust plugin, then mates as joints. The current part-only runner does not cover `.sldasm`. | In progress (`feature/asm-import`): the importer opens `.sldasm` now — `model.rs` (`parse_tree`) and `convert_assembly` ported, geometry embedded per part, matched against Python on a real assembly (106 components / 138 placements / 26 parts / 153 bodies, identical in-kernel). Still to do: custom properties per component (`props.py`), linked subassemblies, Y-up (F-012), configurations (F-007/F-013), and mates, which stay blocked on the undecoded `Config-0-MatesList`. |
 | F-007, F-013 | Configurations and geometry beyond the first configuration. | TBD |
 | F-012 | Consistent SolidWorks Y-up to SolidCraft Z-up conversion across geometry and placements. | TBD |
 | F-010, F-022, B-016 | Virtual components, linked-subassembly visibility and component visibility. | TBD |

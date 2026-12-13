@@ -11,7 +11,7 @@ use craft::plugin::types::{FieldFailure, PluginError};
 use craft::plugin::{clock, control, design, evaluate, log, source};
 use exports::craft::plugin::importer::Guest;
 use serde_json::{json, Value};
-use sw2sc_core::convert::convert_part;
+use sw2sc_core::convert::{convert_assembly, convert_part};
 use sw2sc_core::swfile::{self, SwFile};
 use sw2sc_core::verify::{check_shape_by_faces, eval_from, Eval, Evaluator};
 
@@ -20,7 +20,11 @@ const CHUNK: usize = 1 << 20;
 const PROBE_CAP: usize = 400;
 /// How many of them it reads right through, to price the chunked read in host calls and bytes.
 const READ_CAP: usize = 12;
-const TREE_STREAM: &str = "swXmlContents/COMPINSTANCETREE";
+const TREE_STREAM: &str = sw2sc_core::model::TREE_STREAM;
+/// The largest part this plugin will hold in memory at once. The guest asks for 1 GiB and the
+/// assembly's own file is already in it; beyond this a part is reported as missing geometry
+/// rather than taking the whole run down.
+const MAX_SIBLING: usize = 192 << 20;
 
 struct HostEvaluator {
     start_ms: u64,
@@ -240,6 +244,47 @@ fn probe_assembly(sw: &SwFile, outside_too: bool) -> PluginError {
 
 struct Importer;
 
+/// A referenced file beside the assembly, read in 1 MiB chunks. None when the folder does not hold
+/// it, or holds it under another spelling of the name.
+///
+/// `resolve` comes first because the tree stores the path as the machine that saved the assembly
+/// spelled it, and the host matches a name ignoring case: asking for the resolved name is what
+/// makes `PART.SLDPRT` found from a tree that says `Part.Sldprt`.
+fn sibling(name: &str) -> Option<Vec<u8>> {
+    let path = source::resolve(name).ok().flatten()?;
+    let size = source::size(&path).ok().flatten()? as usize;
+    if size > MAX_SIBLING {
+        return None;
+    }
+    let mut out = Vec::with_capacity(size.min(MAX_SIBLING));
+    let mut at = 0u64;
+    while let Ok(chunk) = source::read(&path, at, CHUNK as u32) {
+        if chunk.is_empty() {
+            break;
+        }
+        out.extend_from_slice(&chunk);
+        at += chunk.len() as u64;
+    }
+    control::progress(0.2 + 0.55 * (at as f64 / size.max(1) as f64).min(1.0) as f32, &format!("Reading {}", base_name(&path)));
+    Some(out)
+}
+
+/// An assembly opened as its own design: components, placements and each part's solid, with the
+/// loss report. No rebuild check: an assembly has no single solid to compare against, and the
+/// parts come in as the solids SolidWorks saved rather than as rebuilt trees.
+fn import_assembly(sw: &SwFile, name: &str, file_name: &str) -> Result<String, PluginError> {
+    control::progress(0.2, "Reading the assembly tree");
+    let mut load = |n: &str| sibling(n);
+    let (d, report) = convert_assembly(sw, name, file_name, true, &mut load)
+        .map_err(|e| PluginError::Unsupported(e))?;
+    control::progress(0.9, "Writing the design");
+    let text = serde_json::to_vec(&d).map_err(|e| invalid("design", e))?;
+    for chunk in text.chunks(CHUNK) {
+        design::write(chunk)?;
+    }
+    Ok(report.to_json().to_string())
+}
+
 impl Guest for Importer {
     fn import_file(_entry: String, file: source::FileInfo, options: String) -> Result<String, PluginError> {
         let opts: Value = serde_json::from_str(&options).unwrap_or_else(|_| json!({}));
@@ -255,7 +300,10 @@ impl Guest for Importer {
         let name = file.name.rsplit_once('.').map_or(file.name.as_str(), |(n, _)| n).to_string();
         let sw = SwFile::from_bytes(&file.name, &bytes).map_err(|e| invalid("file", e.0))?;
         if is_assembly(&file.name, &sw) {
-            return Err(probe_assembly(&sw, opts["probe_outside"].as_bool().unwrap_or(false)));
+            if opts["probe_files"].as_bool().unwrap_or(false) {
+                return Err(probe_assembly(&sw, opts["probe_outside"].as_bool().unwrap_or(false)));
+            }
+            return import_assembly(&sw, &name, &file.name);
         }
         control::progress(0.15, "Reading the feature tree and the solid");
         let mut ev = HostEvaluator { start_ms: clock::now(), evals: std::cell::Cell::new(0), shape_failure: None };

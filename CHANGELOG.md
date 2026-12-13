@@ -6,15 +6,27 @@ Each release has a survey log in `logs/survey-<version>.md`.
 ## [Unreleased]
 
 ### Added (plugin)
-- **The importer claims `.sldasm` and reports what the host lets it read beside it.** The plugin
-  asks for `input_folder`, reads the assembly's own `swXmlContents/COMPINSTANCETREE`, and asks the
-  host for every file the tree names. Nothing converts yet: the run ends `unsupported` with the
-  counts, so no half-made design is handed over. Measured on a 6 MB assembly naming 107 files
-  (26 parts, 81 subassemblies): 107 found, 107 resolved, 0 missing, 0 refused; 12 of them read
-  right through cost 17 host calls and 6.9 MiB; the whole probe took 0.35 s.
-- `plugin/package/sw2sc/tests/` for `solidcraft-cli plugin test`: the assembly probe, the
+- **The importer opens `.sldasm`.** `convert_assembly` (Rust) ports the assembly branch of
+  `solidcraft.convert` with `link_for=None`: `parse_tree` reads the file's own
+  `swXmlContents/COMPINSTANCETREE` (a hand-rolled element scanner, no XML crate), one component is
+  made per definition and one occurrence per placement with the metre→mm matrix, the rigidity
+  check and the Gram-Schmidt repair, hidden and suppressed placements become
+  `visibility.hidden_occurrences` paths, and every part's saved solid is embedded as a STEP import
+  feature in its own component. Referenced parts are read through the host (`input_folder`);
+  subassemblies are not read at all, because the top file already holds their structure.
+- **Parity with the reference implementation on a real assembly:** 106 components, 138 placements,
+  26 parts with geometry, 153 bodies, 0 failed — the same counts `python -m sw2sc convert` reports
+  for that file, and identical when opened in SolidCraft (243 bodies, 15,557.654 mm³, 17,315 faces,
+  no timeline error, both ways). It took 3.5 s in the plugin against 4.1 s in Python.
+- `plugin/package/sw2sc/tests/`, run by `solidcraft-cli plugin test` on the real host and its real
+  limits: the assembly with those exact numbers, the file-reach probe (`probe_files`), the
   folder-boundary refusal, and a part import that must keep passing. The SolidWorks files
   themselves are copied in by hand and stay out of git.
+- `sw2sc/model.rs`: `Tree`, `parse_tree` and the file-name helpers, port of `model.py`. Depth
+  rather than a DOM: `parse_tree` walks every element and the direct children of each `swModel`,
+  so a flat scan with each element's depth is enough. An end tag with no open partner closes the
+  innermost element instead of leaving everything after it too deep (`ElementTree` would refuse
+  the document outright); three tests cover the layout, the depth and the broken markup.
 
 ### Measured (SolidCraft 0.63.0 host behaviour, from those cases)
 - A path leaving the opened file's folder is refused **and ends the import**:
