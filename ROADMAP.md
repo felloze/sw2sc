@@ -80,7 +80,7 @@ Core part conversion comes first.
 
 | Issues | Work still to do | Status |
 |---|---|---|
-| F-005 | Assemblies in the Rust plugin, then mates as joints. The current part-only runner does not cover `.sldasm`. | In progress (`feature/asm-import`): the importer opens `.sldasm` now — `model.rs` (`parse_tree`) and `convert_assembly` ported, geometry embedded per part, matched against Python on a real assembly (106 components / 138 placements / 26 parts / 153 bodies, identical in-kernel). Still to do: custom properties per component (`props.py`), linked subassemblies, Y-up (F-012), configurations (F-007/F-013), and mates, which stay blocked on the undecoded `Config-0-MatesList`. |
+| F-005 | Assemblies in the Rust plugin, then mates as joints. The current part-only runner does not cover `.sldasm`. | In progress (`feature/asm-import`): the importer opens `.sldasm` — `model.rs` (`parse_tree`), `props.rs` (custom properties, 189/189 identical to the reference), `convert_assembly` with geometry embedded per part; matched against Python on two assemblies (structure, per-component properties and well-known metadata, identical kernel measurements). Still to do: `parse_keywords` (`material`, configurations, per-component feature tree), the pre-2015 `[MS-OLEPS]` property set, linked subassemblies, Y-up (F-012), configurations (F-007/F-013), and mates, blocked on the undecoded `Config-0-MatesList`. |
 | F-007, F-013 | Configurations and geometry beyond the first configuration. | TBD |
 | F-012 | Consistent SolidWorks Y-up to SolidCraft Z-up conversion across geometry and placements. | TBD |
 | F-010, F-022, B-016 | Virtual components, linked-subassembly visibility and component visibility. | TBD |

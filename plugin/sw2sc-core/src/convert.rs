@@ -284,6 +284,77 @@ const MAX_OCCURRENCES: usize = 200_000;
 const MAX_QUEUE: usize = 10_000;
 const MAX_PATHS: usize = 10_000;
 
+/// SolidWorks custom property name (lower-case, trimmed) → SolidCraft well-known key.
+/// Port of `WELL_KNOWN` in `solidcraft.py`.
+fn well_known(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "description" => "description",
+        "partno" | "part number" | "partnumber" | "part_number" | "number" => "part_number",
+        "revision" | "rev" => "revision",
+        "author" | "drawnby" | "drawn by" => "author",
+        "company" | "companyname" => "organization",
+        "project" => "project",
+        _ => return None,
+    })
+}
+
+/// Drop control characters, trim, and cap at 4096 UTF-8 bytes without cutting a character — `_text`.
+fn prop_text(v: &str) -> String {
+    let t: String = v.chars().filter(|c| *c >= ' ' || *c == '\t').collect::<String>().trim().to_string();
+    let mut cut = t.len().min(MAX_TEXT);
+    while cut > 0 && !t.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    t[..cut].to_string()
+}
+
+const MAX_TEXT: usize = 4096;
+
+/// Well-known metadata and free properties, as `_split_props`: an empty value is dropped, the
+/// first holder of a well-known key keeps it and a later one with the same key becomes a free
+/// property, and a name longer than 128 bytes is cut. Port of `solidcraft._split_props`.
+pub fn split_props(custom: &[(String, String)]) -> (Value, Value) {
+    let mut meta = serde_json::Map::new();
+    let mut free = serde_json::Map::new();
+    for (k, v) in custom {
+        let v = prop_text(&v.trim_matches('"').trim_matches(|c| c == '“' || c == '”'));
+        if v.is_empty() {
+            continue;
+        }
+        match well_known(&k.trim().to_lowercase()) {
+            Some(key) if !meta.contains_key(key) => {
+                meta.insert(key.into(), json!(v));
+            }
+            _ => {
+                let mut name = prop_text(k);
+                let mut cut = name.len().min(128);
+                while cut > 0 && !name.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                name.truncate(cut);
+                free.insert(if name.is_empty() { "property".into() } else { name }, json!(v));
+            }
+        }
+    }
+    (Value::Object(meta), Value::Object(free))
+}
+
+/// What a referenced file contributes without a KeyWords read: its custom properties and the
+/// version that saved it. `material`, `configurations` and the feature tree of
+/// `_source_meta` still wait on `parse_keywords`.
+fn file_meta(sw: &SwFile) -> (Vec<(String, String)>, String) {
+    let custom = sw
+        .xml(crate::props::CUSTOM_STREAM)
+        .map(|x| crate::props::from_custom_xml(&x))
+        .unwrap_or_default();
+    let version = sw
+        .xml(crate::model::TREE_STREAM)
+        .and_then(|x| crate::model::root_attr(&x, "swVersion"))
+        .or_else(|| sw.xml("swXmlContents/Features").and_then(|x| crate::model::root_attr(&x, "swVersion")))
+        .unwrap_or_default();
+    (custom, version)
+}
+
 /// An assembly as SolidCraft design JSON: one component per definition, one occurrence per
 /// placement, and every part's solid embedded as a STEP import feature in its own component.
 ///
@@ -323,6 +394,24 @@ pub fn convert_assembly(
         "components": [], "occurrences": [],
         "metadata": {METADATA_KEY: {"converter": format!("sw2sc {} (plugin)", VERSION.trim()), "file": file_name}},
     });
+
+    // The assembly's own properties go on the design, as `solidcraft.convert` does: well-known
+    // ones as design metadata, the rest under the converter's namespace.
+    let (top_custom, top_version) = file_meta(sw);
+    let (top_meta, top_free) = split_props(&top_custom);
+    if let Some(o) = top_meta.as_object() {
+        for (k, v) in o {
+            design["metadata"][k] = v.clone();
+        }
+    }
+    design["metadata"][METADATA_KEY]["source_file"] = json!(file_name);
+    design["metadata"][METADATA_KEY]["solidworks_version"] = json!(top_version);
+    design["metadata"][METADATA_KEY]["container"] = json!(sw.container);
+    if let Some(o) = top_free.as_object() {
+        if !o.is_empty() {
+            design["metadata"][METADATA_KEY]["properties"] = Value::Object(o.clone());
+        }
+    }
 
     let mut comp_of: HashMap<String, i64> = HashMap::new();
     comp_of.insert(tree.root.clone(), 0);
@@ -368,29 +457,59 @@ pub fn convert_assembly(
                     crate::model::document_name(&md.file_path)
                 };
                 let mut comp = json!({"id": cid, "name": short, "parent": $parent});
+                let mut comp_meta = serde_json::Map::new();
                 let base = crate::model::base_name(&md.file_path).to_string();
-                // A subassembly's structure is already in this tree, and embedding its parts means
-                // nothing else is wanted from its file: only parts cost a read.
                 let is_asm = md.doc_type.eq_ignore_ascii_case("Assembly") || base.to_lowercase().ends_with(".sldasm");
-                if !is_asm && !base.is_empty() {
+                let mut src = json!({"document_type": md.doc_type, "source_file": base, "configuration": md.configuration});
+                if !base.is_empty() {
                     match read_file!(&base) {
-                        Some(_) => {
+                        Some(bytes) => {
                             definitions_read += 1;
-                            part_files.insert(cid, (base, short));
+                            match SwFile::from_bytes(&base, &bytes) {
+                                Ok(doc) => {
+                                    let (custom, version) = file_meta(&doc);
+                                    let (meta, free) = split_props(&custom);
+                                    if let Some(o) = meta.as_object() {
+                                        for (k, v) in o {
+                                            comp_meta.insert(k.clone(), v.clone());
+                                        }
+                                    }
+                                    if let Some(o) = free.as_object() {
+                                        if !o.is_empty() {
+                                            comp["properties"] = Value::Object(o.clone());
+                                        }
+                                    }
+                                    src["solidworks_version"] = json!(version);
+                                    src["container"] = json!(doc.container);
+                                }
+                                Err(e) => rep.item("degraded", "Referenced file unreadable", &short, &e.0, "unreadable"),
+                            }
+                            // A subassembly's structure is already in this tree: its file is read
+                            // for properties and then dropped, so only parts hold memory.
+                            if is_asm {
+                                cache.remove(&base);
+                            } else {
+                                part_files.insert(cid, (base.clone(), short.clone()));
+                            }
                         }
                         None => {
                             definitions_missing += 1;
-                            rep.item("degraded", "Referenced file not found", &short,
-                                     "structure kept; its geometry is missing (keep the part files beside the assembly)",
-                                     "part_missing");
+                            rep.item(
+                                "degraded",
+                                if is_asm { "Subassembly file not found" } else { "Referenced file not found" },
+                                &short,
+                                "structure kept; its properties and geometry are missing (keep the part files beside the assembly)",
+                                "part_missing",
+                            );
                         }
                     }
                 }
-                let mut src = json!({"document_type": md.doc_type});
                 if md.bbox.len() == 6 {
                     src["bounding_box_mm"] = json!(md.bbox.iter().map(|v| (v * 1000.0 * 1e6).round() / 1e6).collect::<Vec<_>>());
                 }
-                comp["metadata"] = json!({METADATA_KEY: src});
+                src["not_migrated"] = json!(["material", "configurations", "feature tree"]);
+                comp_meta.insert(METADATA_KEY.into(), src);
+                comp["metadata"] = Value::Object(comp_meta);
                 components.insert(cid, comp);
                 cid
             }
@@ -616,6 +735,44 @@ mod tests {
         assert!((m[0][0] * m[0][0] + m[0][1] * m[0][1] + m[0][2] * m[0][2] - 1.0).abs() < 1e-12);
         assert_eq!(m[3], noisy[3], "the translation is left alone");
         assert_eq!(orthonormalise(&[[0.0; 4]; 4])[0], [0.0, 0.0, 0.0, 0.0], "a zero axis stays zero");
+    }
+
+    #[test]
+    fn split_props_sorts_well_known_from_free() {
+        let c = |k: &str, v: &str| (k.to_string(), v.to_string());
+        let (meta, free) = split_props(&[
+            c("Description", "  coil former "),
+            c("PART NUMBER", "\"HAA-01.02\""),
+            c("Rev", "C"),
+            c("Drawn By", "—"),
+            c("Company", "ACME"),
+            c("Weight", "0.009<$5$0.0086$>"),
+            c("材料", "PA66-GF30"),
+            c("Blank", "   "),
+            c("Part Number", "second one loses the key"),
+        ]);
+        assert_eq!(
+            meta,
+            json!({"description": "coil former", "part_number": "HAA-01.02", "revision": "C",
+                   "author": "—", "organization": "ACME"})
+        );
+        // A second property under a name already taken as well-known stays a free property, and
+        // an empty value is dropped rather than written.
+        let f = free.as_object().unwrap();
+        assert_eq!(f["Weight"], json!("0.009<$5$0.0086$>"));
+        assert_eq!(f["材料"], json!("PA66-GF30"));
+        assert_eq!(f["Part Number"], json!("second one loses the key"));
+        assert!(!f.contains_key("Blank"), "empty values are not properties");
+        assert_eq!(f.len(), 3);
+    }
+
+    #[test]
+    fn a_long_value_is_cut_at_a_character_edge() {
+        let long = "閥".repeat(3000); // three bytes each, so 4096 bytes cuts mid-character
+        let (meta, _) = split_props(&[("Description".to_string(), long.clone())]);
+        let kept = meta["description"].as_str().unwrap();
+        assert_eq!(kept.len(), 4095, "1365 whole characters fit in the 4096-byte budget");
+        assert!(long.starts_with(kept));
     }
 
     #[test]

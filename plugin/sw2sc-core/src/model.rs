@@ -50,9 +50,11 @@ pub struct ModelDef {
 #[derive(Debug, Clone, Default)]
 pub struct Tree {
     pub models: HashMap<String, ModelDef>,
-    /// Model ids in document order, so a walk agrees with Python's insertion-ordered dict.
+    /// Document order of the model ids, so a port that walks the tree agrees with Python's dict.
     pub order: Vec<String>,
     pub root: String,
+    /// The `swVersion` of the document element, as `model.load` reads it.
+    pub sw_version: String,
 }
 
 impl Tree {
@@ -65,6 +67,16 @@ impl Tree {
     pub fn has(&self, id: &str) -> bool {
         self.models.contains_key(id)
     }
+}
+
+/// The document element's attribute, which is where `model.load` reads `swVersion` from. Only the
+/// head of the stream is scanned: the document element is the first thing in the file.
+pub fn root_attr(xml: &str, attr: &str) -> Option<String> {
+    let mut cut = xml.len().min(4096);
+    while cut > 0 && !xml.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    elements(&xml[..cut]).into_iter().next()?.attr(attr).map(str::to_string)
 }
 
 /// The file name of a stored path, which is absolute on the machine that saved the assembly.
@@ -178,7 +190,7 @@ pub fn elements(xml: &str) -> Vec<Elem> {
 /// entities resolved. A valueless attribute is skipped rather than guessed at; a missing opening
 /// quote or an unterminated value stops the element's attributes there, which is where
 /// `ElementTree` would have refused the document.
-fn parse_attrs(body: &str) -> Vec<(String, String)> {
+pub(crate) fn parse_attrs(body: &str) -> Vec<(String, String)> {
     let b = body.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -223,7 +235,10 @@ fn parse_attrs(body: &str) -> Vec<(String, String)> {
     out
 }
 
-fn unescape(v: &str) -> String {
+/// The predefined XML entities plus numeric character references (`&#10;`, `&#x20AC;`), as
+/// `ElementTree` resolves them. An unknown or malformed reference keeps its `&` and is copied as
+/// text rather than guessed at.
+pub(crate) fn unescape(v: &str) -> String {
     if !v.contains('&') {
         return v.to_string();
     }
@@ -234,10 +249,28 @@ fn unescape(v: &str) -> String {
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         let tail = &rest[at..];
-        match ENTS.iter().find(|(e, _)| tail.starts_with(e)) {
-            Some((entity, ch)) => {
-                out.push(*ch);
-                rest = &tail[entity.len()..];
+        if let Some((entity, ch)) = ENTS.iter().find(|(e, _)| tail.starts_with(e)) {
+            out.push(*ch);
+            rest = &tail[entity.len()..];
+            continue;
+        }
+        // &#123; or &#x1F;
+        let hex = tail.starts_with("&#x") || tail.starts_with("&#X");
+        let head = if hex { "&#x" } else { "&#" };
+        match tail.strip_prefix(head).and_then(|r| r.find(';')) {
+            Some(end) => {
+                let digits = &tail[head.len()..head.len() + end];
+                let code = u32::from_str_radix(digits, if hex { 16 } else { 10 }).ok();
+                match code.and_then(char::from_u32) {
+                    Some(c) => {
+                        out.push(c);
+                        rest = &tail[head.len() + end + 1..];
+                    }
+                    None => {
+                        out.push('&');
+                        rest = &tail[1..];
+                    }
+                }
             }
             None => {
                 out.push('&');
@@ -263,6 +296,8 @@ pub fn parse_tree(xml: &str) -> Tree {
     let elems = elements(xml);
     let files: Vec<&Elem> = elems.iter().filter(|e| e.name == "swFile").collect();
     let mut tree = Tree::default();
+    // The document element carries the version that saved the file.
+    tree.sw_version = elems.first().and_then(|e| e.attr("swVersion")).unwrap_or("").to_string();
     for (at, m) in elems.iter().enumerate().filter(|(_, e)| e.name == "swModel") {
         let f = m.attr("swFileRef").and_then(|r| files.iter().find(|f| f.attr("id") == Some(r)));
         let md = ModelDef {
@@ -325,7 +360,7 @@ mod tests {
 
     /// The shape `COMPINSTANCETREE` has: files, definitions with their placed instances.
     const SAMPLE: &str = r#"<?xml version="1.0" encoding="UTF-8" ?>
-<swComponentTree>
+<swComponentTree swVersion="14000">
   <swFile id="F1" swPath="C:\Solidworks\Bracket.SLDPRT" swDocType="Part"/>
   <swFile id="F2" swPath="C:\Solidworks\Sub &amp; Parts.SLDASM" swDocType="Assembly"/>
   <swFile id="F3" swPath="C:\Solidworks\Top.SLDASM" swDocType="Assembly"/>
@@ -345,6 +380,7 @@ mod tests {
     fn tree_reads_files_definitions_and_placements() {
         let t = parse_tree(SAMPLE);
         assert_eq!(t.root, "M3", "the configuration names the top definition");
+        assert_eq!(t.sw_version, "14000", "the document element carries the version");
         assert_eq!(t.models.len(), 3);
         let sub = t.get("M2").unwrap();
         assert_eq!(sub.file_path, r"C:\Solidworks\Sub & Parts.SLDASM", "entities are resolved");

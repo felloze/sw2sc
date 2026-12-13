@@ -18,6 +18,23 @@ Each release has a survey log in `logs/survey-<version>.md`.
   26 parts with geometry, 153 bodies, 0 failed — the same counts `python -m sw2sc convert` reports
   for that file, and identical when opened in SolidCraft (243 bodies, 15,557.654 mm³, 17,315 faces,
   no timeline error, both ways). It took 3.5 s in the plugin against 4.1 s in Python.
+- `sw2sc/props.rs`: `from_custom_xml` (port of `props.py`), reading the `UserDefinedProperties`
+  section of `docProps/custom.xml` — attributes, `itertext` joined across children (a linked
+  property writes its `FPVals` text onto the value), named and numeric entities resolved, control
+  characters dropped, a repeated name keeping its first position and taking the later value as a
+  Python dict does. `convert_assembly` now splits those into well-known component metadata
+  (`description`, `part_number`, `revision`, `author`, `organization`, `project`) and free
+  `properties`, on each component and on the design, as `solidcraft._split_props` does. Checked
+  against the reference on every file of both fixtures: **189 of 189 identical**, and for the
+  mechanical assembly all 27 components carry the same properties and the same well-known
+  metadata as the Python design. The pre-2015 `[MS-OLEPS]` route is not ported: it needs code-page
+  tables this crate has no dependency for, and none of the 189 files uses it — a pre-2015 assembly
+  imports without its custom properties.
+- Referenced subassembly files are read for those properties and then dropped rather than held, so
+  the tree costs memory only for parts. `definitions_read` now counts every definition, as Python's
+  does, and each component records `solidworks_version` and `container`. What `_source_meta` also
+  carries — `material`, `configurations`, the feature tree — is listed per component under
+  `not_migrated` until `parse_keywords` is ported.
 - `plugin/package/sw2sc/tests/`, run by `solidcraft-cli plugin test` on the real host and its real
   limits: the assembly with those exact numbers, the file-reach probe (`probe_files`), the
   folder-boundary refusal, and a part import that must keep passing. The SolidWorks files
