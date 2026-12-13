@@ -12,10 +12,15 @@ use craft::plugin::{clock, control, design, evaluate, log, source};
 use exports::craft::plugin::importer::Guest;
 use serde_json::{json, Value};
 use sw2sc_core::convert::convert_part;
-use sw2sc_core::swfile::SwFile;
+use sw2sc_core::swfile::{self, SwFile};
 use sw2sc_core::verify::{check_shape_by_faces, eval_from, Eval, Evaluator};
 
 const CHUNK: usize = 1 << 20;
+/// How many referenced files one probe run asks the host for.
+const PROBE_CAP: usize = 400;
+/// How many of them it reads right through, to price the chunked read in host calls and bytes.
+const READ_CAP: usize = 12;
+const TREE_STREAM: &str = "swXmlContents/COMPINSTANCETREE";
 
 struct HostEvaluator {
     start_ms: u64,
@@ -109,10 +114,135 @@ fn invalid(field: &str, reason: impl ToString) -> PluginError {
     PluginError::InvalidInput(FieldFailure { field: field.into(), reason: reason.to_string() })
 }
 
+/// An assembly: named `.sldasm`, or a file holding assembly streams without the feature stream a
+/// part has.
+fn is_assembly(name: &str, sw: &SwFile) -> bool {
+    if name.rsplit('.').next().is_some_and(|e| e.eq_ignore_ascii_case("sldasm")) {
+        return true;
+    }
+    sw.streams.keys().any(|k| k.contains("Assembly")) && !sw.streams.contains_key(sw2sc_core::features::STREAM)
+}
+
+/// Non-overlapping hits of `needle` in `hay`.
+fn count_all(hay: &str, needle: &str) -> usize {
+    let (h, n) = (hay.as_bytes(), needle.as_bytes());
+    let mut at = 0;
+    let mut hits = 0;
+    while let Some(i) = swfile::find(h, n, at) {
+        hits += 1;
+        at = i + n.len();
+    }
+    hits
+}
+
+/// The `swPath` attributes of the tree's `swFile` elements, in document order. These are absolute
+/// paths on the machine that saved the assembly, so only their file names are usable.
+fn sw_file_paths(xml: &str) -> Vec<String> {
+    let needle = b"swPath=\"";
+    let bytes = xml.as_bytes();
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(i) = swfile::find(bytes, needle, at) {
+        let rest = &xml[i + needle.len()..];
+        let end = rest.find('"').unwrap_or(0);
+        if end > 0 {
+            out.push(rest[..end].to_string());
+        }
+        at = i + needle.len() + end + 1;
+    }
+    out
+}
+
+fn base_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// The first step of assembly support: what the host lets an importer reach beside the assembly.
+///
+/// Nothing converts yet. The numbers below decide the shape of the work — whether the referenced
+/// parts are reachable at all, and how many an assembly names that its own folder does not hold —
+/// so the run ends in `unsupported` rather than handing over a half-made design.
+fn probe_assembly(sw: &SwFile, outside_too: bool) -> PluginError {
+    let Some(xml) = sw.xml(TREE_STREAM) else {
+        return PluginError::Unsupported(format!("no {TREE_STREAM} stream in this assembly"));
+    };
+    let models = count_all(&xml, "<swModel");
+    let references = count_all(&xml, "<swReference");
+    let parts = count_all(&xml, "swDocType=\"Part\"");
+    let subassemblies = count_all(&xml, "swDocType=\"Assembly\"");
+    let mut names: Vec<String> = Vec::new();
+    for p in sw_file_paths(&xml) {
+        let n = base_name(&p).to_string();
+        if !n.is_empty() && !names.iter().any(|q| q.eq_ignore_ascii_case(&n)) {
+            names.push(n);
+        }
+    }
+    let named = names.len();
+    log::log(
+        log::Level::Info,
+        &format!("assembly probe: {models} models ({parts} parts, {subassemblies} assemblies), {references} references, {named} files named"),
+    );
+    control::progress(0.6, "Asking the host for the files beside the assembly");
+    let mut found = 0;
+    let mut resolved = 0;
+    let mut missing = 0;
+    let mut refused = 0;
+    let mut read_calls = 0;
+    let mut read_kib = 0;
+    let mut first_refusal = String::new();
+    for (i, n) in names.iter().take(PROBE_CAP).enumerate() {
+        match source::size(n) {
+            Ok(Some(_)) => found += 1,
+            Ok(None) => missing += 1,
+            Err(e) => {
+                refused += 1;
+                if first_refusal.is_empty() {
+                    first_refusal = format!("size({n}): {e:?}");
+                }
+                continue;
+            }
+        }
+        if matches!(source::resolve(n), Ok(Some(_))) {
+            resolved += 1;
+        }
+        // Read the first few right through: this is what opening every part costs, per 1 MiB call.
+        if i < READ_CAP {
+            let mut at = 0u64;
+            while let Ok(b) = source::read(n, at, CHUNK as u32) {
+                if b.is_empty() {
+                    break;
+                }
+                read_calls += 1;
+                read_kib += b.len() / 1024;
+                at += b.len() as u64;
+            }
+        }
+    }
+    let asked = found + missing + refused;
+    // The host's own boundary, checked only when asked: a refused path ends the whole import, so
+    // the guest cannot catch it. `tests/outside_folder.json` expects that refusal instead.
+    let outside = match outside_too {
+        false => "not asked".to_string(),
+        true => match source::size("../outside.sldprt") {
+            Ok(_) => "accepted".to_string(),
+            Err(e) => format!("refused: {e:?}"),
+        },
+    };
+    let shown = first_refusal.chars().take(160).collect::<String>();
+    let text = format!(
+        "assembly probe: {models} models, {references} references, {named} files named, \
+         {asked} asked the host for: {found} found, {resolved} resolved, {missing} missing, \
+         {refused} refused; {read_calls} read calls moved {read_kib} KiB. outside the folder: {outside}. {shown}"
+    );
+    log::log(log::Level::Info, &text);
+    PluginError::Unsupported(text)
+}
+
 struct Importer;
 
 impl Guest for Importer {
-    fn import_file(_entry: String, file: source::FileInfo, _options: String) -> Result<String, PluginError> {
+    fn import_file(_entry: String, file: source::FileInfo, options: String) -> Result<String, PluginError> {
+        let opts: Value = serde_json::from_str(&options).unwrap_or_else(|_| json!({}));
         let mut bytes = Vec::with_capacity(file.size as usize);
         while (bytes.len() as u64) < file.size {
             let chunk = source::read("", bytes.len() as u64, CHUNK as u32)?;
@@ -124,8 +254,8 @@ impl Guest for Importer {
         }
         let name = file.name.rsplit_once('.').map_or(file.name.as_str(), |(n, _)| n).to_string();
         let sw = SwFile::from_bytes(&file.name, &bytes).map_err(|e| invalid("file", e.0))?;
-        if sw.streams.keys().any(|k| k.contains("Assembly")) && !sw.streams.contains_key(sw2sc_core::features::STREAM) {
-            return Err(PluginError::Unsupported("assemblies are not converted by this plugin yet; open their parts".into()));
+        if is_assembly(&file.name, &sw) {
+            return Err(probe_assembly(&sw, opts["probe_outside"].as_bool().unwrap_or(false)));
         }
         control::progress(0.15, "Reading the feature tree and the solid");
         let mut ev = HostEvaluator { start_ms: clock::now(), evals: std::cell::Cell::new(0), shape_failure: None };

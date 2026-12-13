@@ -1,0 +1,6 @@
+{
+  "entry": "open",
+  "description": "The part path still imports after the assembly probe landed. Copy any SolidWorks part into this folder as part.SLDPRT.",
+  "file": "part.SLDPRT",
+  "expect": {}
+}

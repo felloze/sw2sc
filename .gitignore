@@ -10,6 +10,11 @@ __pycache__/
 plugin/target/
 plugin/package/sw2sc/*.wasm
 plugin/*.zip
+# Assembly probe fixtures: third-party SolidWorks files, copied in by hand (tests/assembly_probe.json)
+plugin/package/sw2sc/tests/*.sldasm
+plugin/package/sw2sc/tests/*.sldprt
+plugin/package/sw2sc/tests/*.SLDASM
+plugin/package/sw2sc/tests/*.SLDPRT
 # Private names and aliases for tools/publish.py (never committed)
 .private/
 

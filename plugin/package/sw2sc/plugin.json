@@ -15,8 +15,19 @@
         "name": "open",
         "kind": "importer",
         "extensions": [
-          "sldprt"
-        ]
+          "sldprt",
+          "sldasm"
+        ],
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "probe_outside": {
+              "type": "boolean",
+              "title": "Also ask for a path outside the opened file's folder",
+              "default": false
+            }
+          }
+        }
       }
     ],
     "limits": {
@@ -26,7 +37,8 @@
       "stack_kib": 16384
     },
     "permissions": {
-      "clock": true
+      "clock": true,
+      "input_folder": true
     }
   }
 }

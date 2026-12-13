@@ -1,0 +1,9 @@
+{
+  "entry": "open",
+  "description": "What the host lets an importer reach beside an assembly. The probe ends unsupported on purpose: nothing converts yet. Copy an assembly and the parts it names into this folder, keeping their names, then run `solidcraft-cli plugin test plugin/package/sw2sc`.",
+  "file": "assembly.SLDASM",
+  "expect": {
+    "error": "unsupported",
+    "message": "assembly probe:"
+  }
+}

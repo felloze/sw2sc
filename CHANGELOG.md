@@ -5,6 +5,32 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+### Added (plugin)
+- **The importer claims `.sldasm` and reports what the host lets it read beside it.** The plugin
+  asks for `input_folder`, reads the assembly's own `swXmlContents/COMPINSTANCETREE`, and asks the
+  host for every file the tree names. Nothing converts yet: the run ends `unsupported` with the
+  counts, so no half-made design is handed over. Measured on a 6 MB assembly naming 107 files
+  (26 parts, 81 subassemblies): 107 found, 107 resolved, 0 missing, 0 refused; 12 of them read
+  right through cost 17 host calls and 6.9 MiB; the whole probe took 0.35 s.
+- `plugin/package/sw2sc/tests/` for `solidcraft-cli plugin test`: the assembly probe, the
+  folder-boundary refusal, and a part import that must keep passing. The SolidWorks files
+  themselves are copied in by hand and stay out of git.
+
+### Measured (SolidCraft 0.63.0 host behaviour, from those cases)
+- A path leaving the opened file's folder is refused **and ends the import**:
+  `permission_denied: input_folder: ../outside.sldprt is not a plain path inside the folder`. The
+  guest cannot catch it, so a converter must never probe for a file it is unsure about.
+- An option the entry does not declare in `input_schema` is refused before the run starts:
+  `is not an input of this entry`.
+- `log.log` out of an importer run does not reach `plugin test --out`'s journal (the file comes out
+  empty); the loss report and the error text are the only channels to the user.
+- An import has no design-size limit (`plugins.md`: "a design as large as the file the user chose
+  needs"), so the 256 MiB hand-over ceiling reported in issue #1 against SolidCraft 0.49.0 no
+  longer applies. Importer components are capped at 64 MiB, with `deadline_ms` up to 600000.
+- Importer runs are outside the command plugin's 256-host-call ceiling, and a manifest that asks
+  for more memory than the user's ceiling (default 128 MiB) needs `--plugin-limits` on the command
+  line or Preferences › Plugins.
+
 ## [0.19.0] - 2026-12-12
 
 ### Investigated
