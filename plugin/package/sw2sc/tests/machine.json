@@ -1,0 +1,12 @@
+{
+  "entry": "open",
+  "description": "A mechanical assembly whose parts are modelled (thin bends, fillets) rather than imported bodies, which is what the part path was measured on. Run with the owner's own files, so no counts are pinned here: the case asks only that the assembly opens with no failed feature. To check parity, convert the same file with `python -m sw2sc convert` and compare the counts and what SolidCraft measures for both designs.",
+  "file": "machine.SLDASM",
+  "expect": {
+    "reply": {
+      "format": "sw2sc.open",
+      "name": "machine",
+      "errors": 0
+    }
+  }
+}

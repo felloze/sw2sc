@@ -22,6 +22,12 @@ Each release has a survey log in `logs/survey-<version>.md`.
   limits: the assembly with those exact numbers, the file-reach probe (`probe_files`), the
   folder-boundary refusal, and a part import that must keep passing. The SolidWorks files
   themselves are copied in by hand and stay out of git.
+- `tests/machine.json`: an owner-supplied assembly whose parts are **modelled** (thin bends,
+  fillets) rather than imported bodies — the case asks only that it opens with no failed feature,
+  since a private model's counts stay out of the repository. Measured locally against
+  `python -m sw2sc convert` on that same file: every count agrees, the two designs measure
+  identically in the kernel with no failed feature either way, and the host peaked at 164 MB of all
+  the cases run together against the manifest's 1024 MiB ask (Python: 77 MB for the same file).
 - `sw2sc/model.rs`: `Tree`, `parse_tree` and the file-name helpers, port of `model.py`. Depth
   rather than a DOM: `parse_tree` walks every element and the direct children of each `swModel`,
   so a flat scan with each element's depth is enough. An end tag with no open partner closes the
