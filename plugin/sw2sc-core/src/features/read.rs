@@ -323,12 +323,12 @@ fn ci(pattern: &str) -> Regex {
 
 fn says_cut(nm: &str) -> bool {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| ci("cut|вырез|enl|corte|cortar|schnitt|taglio|řez")).is_match(nm)
+    R.get_or_init(|| ci("cut|вырез|enl|corte|cortar|schnitt|taglio|řez|切除")).is_match(nm)
 }
 
 fn says_boss(nm: &str) -> bool {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| ci("boss|бобышка|ressalto|saliente|aufsatz|estrusione|bossage|výstupek")).is_match(nm)
+    R.get_or_init(|| ci("boss|бобышка|ressalto|saliente|aufsatz|estrusione|bossage|výstupek|凸台")).is_match(nm)
 }
 
 /// (record index or None, record, name)
@@ -891,7 +891,15 @@ pub fn read_config(sw: &SwFile, config: usize) -> Option<Vec<Feature>> {
                         f.chamfer_deg = Some(py_round(d2.to_degrees(), 6));
                     }
                     Some(d2) if 1e-7 < d2 && d2 < 10.0 => f.chamfer_mm2 = Some(d2 * 1000.0),
-                    _ => f.chamfer_deg = Some(45.0),
+                    _ => {
+                        // a distance-distance chamfer stores its second distance as D3
+                        let d3 = find_in(b, &[0xff, 0xfe, 0xff, 0x02, b'D', 0, b'3', 0], r.offset, end)
+                            .and_then(|j| param_value(b, j));
+                        match d3 {
+                            Some(d3) if 1e-7 < d3 && d3 < 10.0 => f.chamfer_mm2 = Some(d3 * 1000.0),
+                            _ => f.chamfer_deg = Some(45.0),
+                        }
+                    }
                 }
             }
             match rad {
@@ -2529,6 +2537,28 @@ mod tests {
             same_sense,
             approx: false,
         })
+    }
+
+    #[test]
+    fn localized_dissectable_extrusions_and_two_distance_chamfers_are_read() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../package/sw2sc/tests/推片二.SLDPRT");
+        if !path.is_file() {
+            return;
+        }
+        let sw = SwFile::open(&path).unwrap();
+        let feats = read(&sw).unwrap();
+        let cut = feats.iter().find(|f| f.name == "切除-拉伸20").unwrap();
+        assert_eq!(cut.kind, "cut");
+        assert_eq!(cut.profile.as_deref(), Some("草图29"));
+        assert!((cut.depth_mm.unwrap() - 0.4).abs() < 1e-9);
+        let chamfer = feats.iter().find(|f| f.name == "倒角4").unwrap();
+        assert_eq!(chamfer.kind, "chamfer");
+        assert!((chamfer.radius_mm.unwrap() - 0.4).abs() < 1e-9);
+        assert!((chamfer.chamfer_mm2.unwrap() - 0.2).abs() < 1e-9);
+        assert_eq!(chamfer.edges.len(), 4);
+        let chamfer5 = feats.iter().find(|f| f.name == "倒角5").unwrap();
+        assert!((chamfer5.radius_mm.unwrap() - 0.2).abs() < 1e-9);
+        assert!((chamfer5.chamfer_mm2.unwrap() - 0.4).abs() < 1e-9);
     }
 
     #[test]

@@ -485,6 +485,25 @@ class SavedSketchGeometryTests(unittest.TestCase):
         self.assertEqual(sk.dims_skipped, [])
         self.assertEqual(sk.relations_skipped, 0)
 
+    def test_dissectable_extrusions_and_two_distance_chamfer_are_read(self):
+        from sw2sc.swfile import SwFile
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                            "plugin", "package", "sw2sc", "tests", "推片二.SLDPRT")
+        if not os.path.isfile(path):
+            self.skipTest("fixture not copied")
+        fs = features.read(SwFile(path))
+        cut = next(f for f in fs if f.name == "切除-拉伸20")
+        self.assertEqual((cut.kind, cut.profile), ("cut", "草图29"))
+        self.assertAlmostEqual(cut.depth_mm, 0.4, places=6)
+        chamfer = next(f for f in fs if f.name == "倒角4")
+        self.assertEqual(chamfer.kind, "chamfer")
+        self.assertAlmostEqual(chamfer.radius_mm, 0.4, places=6)
+        self.assertAlmostEqual(chamfer.chamfer_mm2, 0.2, places=6)
+        self.assertEqual(len(chamfer.edges), 4)
+        chamfer5 = next(f for f in fs if f.name == "倒角5")
+        self.assertAlmostEqual(chamfer5.radius_mm, 0.2, places=6)
+        self.assertAlmostEqual(chamfer5.chamfer_mm2, 0.4, places=6)
+
     def test_contour_filter_preserves_positional_dimension_references(self):
         sk = sketch({9: (99, 0), 20: (0, 0), 4: (5, 0), 8: (10, 0)}, lines=[(20, 4), (4, 8)])
         sk.dims = [("D5", "sgPntPntDist", 0.005, [("sgPointHandle", 1), ("sgPointHandle", 2)])]

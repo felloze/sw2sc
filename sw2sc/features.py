@@ -465,7 +465,13 @@ def read(sw, config_index: int = 0) -> list[Feature] | None:
                 elif d2 is not None and 1e-7 < d2 < 10:
                     f.chamfer_mm2 = d2 * 1000
                 else:
-                    f.chamfer_deg = 45.0
+                    # a distance-distance chamfer stores its second distance as D3
+                    j3 = b.find(b"\xff\xfe\xff\x02D\x003\x00", r.offset, end)
+                    d3 = _param_value(b, j3) if j3 >= 0 else None
+                    if d3 is not None and 1e-7 < d3 < 10:
+                        f.chamfer_mm2 = d3 * 1000
+                    else:
+                        f.chamfer_deg = 45.0
             elif r.cls == "VarFillet_c":
                 # a variable-radius fillet: each edge has its own radius, stored as D0, D1, D2...
                 m = re.search(r'<Feature [^>]*Name="%s"[^>]*>(.*?)</Feature>' % re.escape(html.escape(nm)), kw, re.S)

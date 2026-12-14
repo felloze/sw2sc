@@ -1728,8 +1728,8 @@ def _recover(b: bytes, named: list, kw: str) -> list:
         if e_t and e_t[0] in ("Extrusion", "Cut") and r.cls not in ("moCut_c",):
             want = BOSS if e_t[1] in _BOSS_TYPES else CUT if e_t[1] in _CUT_TYPES else r.cls
             if want not in (BOSS, CUT):   # a drifted tag read it as something else (a fillet …)
-                want = CUT if e_t[0] == "Cut" or re.search(r"cut|вырез|enl|corte|cortar|schnitt|taglio|řez", nm, re.I) else \
-                    BOSS if re.search(r"boss|бобышка|ressalto|saliente|aufsatz|estrusione|bossage|výstupek", nm, re.I) else want
+                want = CUT if e_t[0] == "Cut" or re.search(r"cut|вырез|enl|corte|cortar|schnitt|taglio|řez|切除", nm, re.I) else \
+                    BOSS if re.search(r"boss|бобышка|ressalto|saliente|aufsatz|estrusione|bossage|výstupek|凸台", nm, re.I) else want
             if want != r.cls:
                 r = archive.Record(r.offset, r.number, want, r.new_class)
         fixed.append((k, r, nm))
@@ -1767,7 +1767,7 @@ def _recover(b: bytes, named: list, kw: str) -> list:
                     break
                 if e in ("Extrusion", "Cut") and c not in (BOSS, CUT, "moCut_c"):
                     # an extrude is a boss or a cut, whatever a drifted tag says
-                    c = CUT if e == "Cut" or re.search(r"cut|вырез|enl|corte|cortar|schnitt|taglio|řez", nm, re.I) else BOSS if re.search(r"boss|бобышка|ressalto|saliente|aufsatz|estrusione|bossage|výstupek", nm, re.I) else None
+                    c = CUT if e == "Cut" or re.search(r"cut|вырез|enl|corte|cortar|schnitt|taglio|řez|切除", nm, re.I) else BOSS if re.search(r"boss|бобышка|ressalto|saliente|aufsatz|estrusione|bossage|výstupek|凸台", nm, re.I) else None
                 if c and is_feature_class(c):
                     extra.append((None, archive.Record(i - 4, -1, c, False), nm))
                 break
