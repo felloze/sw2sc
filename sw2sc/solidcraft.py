@@ -162,7 +162,7 @@ def _orthonormalise(m):
     return [x + [0.0], y + [0.0], z + [0.0], m[3]]
 
 
-def _tree_leaves(tree, mid: str, index, here: str, step_for, depth: int = 0, m=None):
+def _tree_leaves(tree, mid: str, index, here: str, step_for, depth: int = 0, m=None, config_for=None, states=None):
     """Every part placement inside a definition, in that definition's own frame, as
     (name, STEP text, matrix) — what `stepasm.StepAssembly.write` takes.
 
@@ -177,7 +177,19 @@ def _tree_leaves(tree, mid: str, index, here: str, step_for, depth: int = 0, m=N
         return out
     for r in md.refs:
         child = tree.models.get(r.model_ref)
-        if child is None or r.hidden or r.suppressed:
+        if child is None:
+            continue
+        found = index.find(child.file_path, here) if child.file_path else None
+        if not found:
+            continue
+        child_key = os.path.basename(found).lower()
+        # A BOM sidecar states what SolidWorks shows under the selected configuration. Its
+        # `normal` overrides the tree's own flag, which is only the state under one configuration.
+        state = states.get(child_key) if states is not None else None
+        if state is None:
+            if r.hidden or r.suppressed:
+                continue
+        elif state == "suppressed":
             continue
         mm = _matrix(r.transform)
         if not _is_placement(mm):
@@ -185,14 +197,12 @@ def _tree_leaves(tree, mid: str, index, here: str, step_for, depth: int = 0, m=N
             if not _is_placement(mm):
                 mm = _matrix([])
         at = stepasm.mat_mul(m, mm)
-        found = index.find(child.file_path, here) if child.file_path else None
-        if not found:
-            continue
         short = os.path.splitext(model.basename(found))[0] or child.name
         if (child.doc_type or "").upper() == "ASSEMBLY" or found.lower().endswith(".sldasm"):
-            out.extend(_tree_leaves(tree, r.model_ref, index, here, step_for, depth + 1, at))
+            out.extend(_tree_leaves(tree, r.model_ref, index, here, step_for, depth + 1, at, config_for, states))
             continue
-        text = step_for(found, short)
+        wanted = config_for(child_key) if config_for else None
+        text = step_for(found, short, wanted) if wanted else step_for(found, short)
         if text:
             out.append((short, text, at))
     return out
@@ -200,7 +210,8 @@ def _tree_leaves(tree, mid: str, index, here: str, step_for, depth: int = 0, m=N
 
 def convert(path: str, search_dir: str | None = None, with_geometry: bool = True,
             link_for=None, index: "FileIndex | None" = None, feature_tree: bool = True,
-            step_cache: "dict[str, str | None] | None" = None) -> tuple[dict, Report]:
+            step_cache: "dict[str, str | None] | None" = None,
+            config_map: dict | None = None) -> tuple[dict, Report]:
     """Convert one SolidWorks file to a SolidCraft design.
 
     link_for(file_path) may return (path relative to the new design, SHA-256 of that design file)
@@ -209,9 +220,32 @@ def convert(path: str, search_dir: str | None = None, with_geometry: bool = True
     its bodies are placed by a STEP assembly of the parts under it, composed from **this file's**
     copy of the tree, because a subassembly's own file can store the same instances elsewhere
     (F-049). The geometry is therefore always written here, which is what `step_cache` is for: pass
-    a dict to keep one part's solid converted once across the designs of one import."""
+    a dict to keep one part's solid converted once across the designs of one import.
+
+    `config_map` is the optional `{"configs": ...}` sidecar made by `tools/config_map.py` from a
+    SolidWorks BOM; without one it is read from `<path>.configs.json` when present. It gives each
+    assembly configuration's child configuration and suppression state, which the file's own
+    streams do not expose to a reader that never starts SolidWorks."""
     rep = Report(source=path)
     top = model.load(path)
+    if config_map is None and os.path.isfile(path + ".configs.json"):
+        try:
+            with open(path + ".configs.json", encoding="utf-8") as fh:
+                config_map = json.load(fh)
+        except (OSError, ValueError) as e:
+            rep.warn(f"configuration sidecar unreadable: {e}")
+            config_map = None
+    bom_configs = (config_map or {}).get("assemblies", {}) if isinstance(config_map, dict) else {}
+    vis_of_component: dict[int, dict[str, bool]] = {}
+
+    def shown_in_any_configuration(parent_file: str, child_file: str) -> bool:
+        """A global hidden path would hide the part in every configuration. Only do that when
+        the BOM never lists it as normal under this parent, whatever the tree's active-state flag."""
+        parent = os.path.basename(parent_file or "").lower()
+        child = os.path.basename(child_file or "").lower()
+        parents = bom_configs.get(parent, {})
+        return any(v.get(child, {}).get("state") == "normal" for v in parents.values())
+
     for w in top.warnings:
         rep.warn(f"{top.name}: {w}")
     here = os.path.dirname(os.path.abspath(path))
@@ -280,6 +314,17 @@ def convert(path: str, search_dir: str | None = None, with_geometry: bool = True
         linked_asm: set[str] = set()  # subassembly models made into links (not expanded)
         comp_of: dict[str, int] = {tree.root: 0}
         components: dict[int, dict] = {}
+        # Per-configuration visibility measured from SolidWorks (the BOM reader does not expose
+        # hidden state). A placed instance whose visibility changes gets its own component and
+        # import feature, so the configuration table can suppress it without hiding the others.
+        visibility_by_occ: dict[str, dict[str, bool]] = {}
+        for cname, occs in ((config_map or {}).get("visibility") or {}).items():
+            for occ, shown in occs.items():
+                visibility_by_occ.setdefault(occ, {})[cname] = bool(shown)
+        split_visibility = {occ: states for occ, states in visibility_by_occ.items()
+                            if len(set(states.values())) > 1}
+        vis_of_component: dict[int, dict[str, bool]] = {}
+        split_components: set[int] = set()
         occ_count = 0
 
         def component_for(mid: str, parent_comp: int) -> int:
@@ -349,6 +394,31 @@ def convert(path: str, search_dir: str | None = None, with_geometry: bool = True
                     rep.warn(f"{md.name}: instance {r.name}<{r.number}> points at a missing definition")
                     continue
                 child_comp = component_for(r.model_ref, comp_id)
+                occ_name = f"{r.name}:{r.number}"
+                if occ_name in split_visibility and child_comp in components:
+                    base_comp = child_comp
+                    child_comp = nid()
+                    split_comp = dict(components[base_comp])
+                    split_comp["id"] = child_comp
+                    split_comp["name"] = f"{split_comp.get('name', r.name)} ({occ_name})"
+                    components[child_comp] = split_comp
+                    if base_comp in part_files:
+                        part_files[child_comp] = part_files[base_comp]
+                    if any(t[1] == base_comp for t in linked_subs):
+                        mid0, _, _, short0 = next(t for t in linked_subs if t[1] == base_comp)
+                        link0 = design.get("links", {}).get(str(base_comp), {})
+                        new_fid = nid()
+                        design["features"].append({"id": new_fid, "name": short0, "suppressed": False,
+                                                   "component": child_comp, "type": "import",
+                                                   "file": link0.get("path", short0), "step": ""})
+                        if link0:
+                            design.setdefault("links", {})[str(child_comp)] = {
+                                "path": link0.get("path", ""), "feature": new_fid,
+                                "file_sha256": link0.get("file_sha256", ""),
+                            }
+                        linked_subs.append((mid0, child_comp, new_fid, short0))
+                    vis_of_component[child_comp] = split_visibility[occ_name]
+                    split_components.add(child_comp)
                 m = _matrix(r.transform)
                 if not _is_placement(m):
                     m = _orthonormalise(m)
@@ -365,12 +435,27 @@ def convert(path: str, search_dir: str | None = None, with_geometry: bool = True
                 })
                 if r.suppressed:
                     rep.warn(f"{md.name}: {r.name}<{r.number}> is suppressed in SolidWorks; kept hidden")
-                if r.suppressed or r.hidden:
+                child_file = tree.models[r.model_ref].file_path if r.model_ref in tree.models else ""
+                # A suppressed instance placed directly in the top assembly has no configuration
+                # column of its own, so the only way to keep it out is a global hidden path (PIN:3).
+                # Hidden-but-not-suppressed instances are the active-state flag on a part that the
+                # selected configuration can show (the shell, 4102EA NO静簧), so the BOM wins there.
+                top_level = comp_id == 0
+                if child_comp not in split_components and (
+                        (r.suppressed and top_level)
+                        or ((r.suppressed or r.hidden) and not shown_in_any_configuration(md.file_path, child_file))):
                     hidden_paths.append(("pending", comp_id, oid))  # resolved below
                 if r.virtual:
                     rep.warn(f"{md.name}: {r.name}<{r.number}> is a virtual component (stored inside the assembly)")
                 if r.model_ref not in linked_asm:
                     queue.append((r.model_ref, child_comp, depth + 1))
+        used_components = {o["component"] for o in design["occurrences"]}
+        components = {k: v for k, v in components.items() if k in used_components}
+        part_files = {k: v for k, v in part_files.items() if k in used_components}
+        linked_subs = [t for t in linked_subs if t[1] in used_components]
+        design["features"] = [f for f in design["features"] if f.get("component") in used_components]
+        if "links" in design:
+            design["links"] = {k: v for k, v in design["links"].items() if int(k) in used_components}
         design["components"] = [components[k] for k in sorted(components)]
 
         # Hidden placements: SolidCraft wants full occurrence paths from the root, one per
@@ -406,7 +491,8 @@ def convert(path: str, search_dir: str | None = None, with_geometry: bool = True
         g = {"parts_with_geometry": 0, "bodies": 0, "faces": 0, "approx_faces": 0, "faces_left_out": 0}
         steps: "dict[str, str | None]" = step_cache if step_cache is not None else {}
         config_rows: list[tuple[int, str, list[str]]] = []  # row id, name, cells
-        config_columns: list[dict] = []
+        config_columns: list[dict] = []  # suppress columns added while walking assembly parts
+        config_cells: dict[str, list[str]] = {name: [] for name in top.configurations}
 
         def note_step(pname: str, gw: list[str], st: dict) -> None:
             for k in ("bodies", "faces", "approx_faces", "faces_left_out"):
@@ -433,6 +519,46 @@ def convert(path: str, search_dir: str | None = None, with_geometry: bool = True
             steps[fpath] = text
             return text
 
+        config_steps: dict[tuple[str, str], str | None] = {}
+
+        def step_for_config(fpath: str, pname: str, cname: str) -> str | None:
+            """A part's solid under one named configuration, used when composing a linked subassembly."""
+            key = (fpath, cname)
+            if key in config_steps:
+                return config_steps[key]
+            doc = doc_for(fpath)
+            idx = None
+            if doc is not None and cname in doc.configurations:
+                ids = doc.config_ids or list(range(len(doc.configurations)))
+                idx = ids[doc.configurations.index(cname)]
+            sw = SwFile(fpath)
+            try:
+                text, gw, st = geometry.part_to_step(sw, pname, idx)
+            except Exception as e:  # corrupt geometry must not lose the structure
+                text, gw, st = None, [f"geometry unreadable: {type(e).__name__}: {e}"], {}
+            if not text and doc is not None and doc.config_ids:
+                # A configuration can be real in SolidWorks yet carry no saved solid of its own.
+                # An "装配" configuration with no body is normally mirrored by a "图纸" configuration
+                # of the same design; use that before falling back to the first solid.
+                first = doc.config_ids[0]
+                fallback_idx = None
+                fallback_name = ""
+                if cname.endswith("装配"):
+                    twin = cname[:-2] + "图纸"
+                    if twin in doc.configurations:
+                        fallback_idx = doc.config_ids[doc.configurations.index(twin)]
+                        fallback_name = twin
+                if fallback_idx is None and idx != first:
+                    fallback_idx, fallback_name = first, doc.configurations[0]
+                if fallback_idx is not None and fallback_idx != idx:
+                    fallback, gw, st = geometry.part_to_step(sw, pname, fallback_idx)
+                    if fallback:
+                        note_step(f"{pname} ({cname}: no saved solid, using {fallback_name})", gw, st)
+                        text = fallback
+            note_step(f"{pname} ({cname})", gw, st)
+            config_steps[key] = text
+            return text
+
         def part_configs(fpath: str, pname: str):
             """Configurations of a single part with more than one saved solid (F-013). Names come
             from KeyWords; each name's `id` selects the `Config-N-*` streams holding that solid."""
@@ -453,10 +579,52 @@ def convert(path: str, search_dir: str | None = None, with_geometry: bool = True
                     variants.append((name, text))
             return (doc.configurations, mapping, variants) if len(variants) > 1 else None
 
+        def assembly_part_variants(fpath: str, pname: str):
+            """Per-part geometry for an assembly's configurations. A sidecar made from SolidWorks'
+            own BOM names the child configuration and suppression state for each assembly config;
+            without one, a same-named part configuration is used and everything stays visible."""
+            if top.tree is None or len(top.configurations) < 2:
+                return None
+            side = (config_map or {}).get("configs", {}) if isinstance(config_map, dict) else {}
+            key = os.path.basename(fpath).lower()
+            doc = doc_for(fpath)
+            if doc is None:
+                return None
+            ids = doc.config_ids or list(range(len(doc.configurations)))
+            texts: dict[str, str] = {}
+            for name, idx in zip(doc.configurations, ids):
+                try:
+                    text, gw, st = geometry.part_to_step(SwFile(fpath), pname, idx)
+                except Exception as e:  # an unreadable configuration keeps the first solid
+                    text, gw, st = None, [f"geometry unreadable: {type(e).__name__}: {e}"], {}
+                note_step(f"{pname} ({name})", gw, st)
+                if text:
+                    texts[name] = text
+            if not texts:
+                return None
+            first = next(iter(texts))
+            variants: list[tuple[str, str]] = []
+            seen: dict[str, int] = {}
+            selection: dict[str, int] = {}
+            states: dict[str, str] = {}
+            for cname in top.configurations:
+                entry = side.get(cname, {}).get(key, {})
+                wanted = entry.get("config") or (cname if cname in texts else "")
+                states[cname] = entry.get("state", "normal")
+                text = texts.get(wanted, texts.get(doc.configurations[0], texts[first]))
+                label = wanted if wanted in texts else doc.configurations[0]
+                if text not in seen:
+                    seen[text] = len(variants)
+                    variants.append((label, text))
+                selection[cname] = seen[text]
+            switching = len(variants) > 1 or any(s == "suppressed" for s in states.values())
+            return (variants, selection, states) if switching else None
+
         for cid, (fpath, pname) in sorted(part_files.items()):
             linked = link_for(fpath) if link_for else None
             rel, sha = linked if linked else (model.basename(fpath), None)
             configs = part_configs(fpath, pname)
+            assembly = None if configs else assembly_part_variants(fpath, pname)
             if configs:
                 names, mapping, variants = configs
                 active = mapping.get(names[0] if names else "", 0)
@@ -475,6 +643,26 @@ def convert(path: str, search_dir: str | None = None, with_geometry: bool = True
                 fid = fids[active]
                 g["parts_with_geometry"] += 1
                 g["configurations"] = g.get("configurations", 0) + len(variants)
+            elif assembly:
+                variants, selection, states = assembly
+                active_cfg = top.configurations[0]
+                active = selection.get(active_cfg, 0)
+                fids = []
+                for vi, (cname, text) in enumerate(variants):
+                    fid = nid()
+                    fids.append(fid)
+                    design["features"].append({"id": fid, "name": f"{pname} ({cname})",
+                                               "suppressed": vi != active
+                                               or states.get(active_cfg, "normal") == "suppressed",
+                                               "component": cid, "type": "import", "file": rel, "step": text})
+                config_columns.extend({"suppress": f} for f in fids)
+                for cname in top.configurations:
+                    hidden = states.get(cname, "normal") == "suppressed"
+                    config_cells[cname].extend("true" if hidden or selection.get(cname, 0) != vi else "false"
+                                               for vi in range(len(variants)))
+                fid = fids[active]
+                g["parts_with_geometry"] += 1
+                g["configurations"] = g.get("configurations", 0) + len(variants)
             else:
                 text = step_for(fpath, pname)
                 if not text:
@@ -486,28 +674,88 @@ def convert(path: str, search_dir: str | None = None, with_geometry: bool = True
             if linked:
                 design.setdefault("links", {})[str(cid)] = {"path": rel, "feature": fid, "file_sha256": sha}
                 g["parts_linked"] = g.get("parts_linked", 0) + 1
+        side = (config_map or {}).get("configs", {}) if isinstance(config_map, dict) else {}
+        by_sub = (config_map or {}).get("assemblies", {}) if isinstance(config_map, dict) else {}
         for mid, cid, fid, short in linked_subs:
-            leaves = _tree_leaves(tree, mid, index, here, step_for)
             by = next((f for f in design["features"] if f["id"] == fid), None)
-            try:
-                text = stepasm.StepAssembly(short).write(leaves) if leaves else None
-                if text is None:
-                    raise ValueError("nothing to place")
-            except ValueError as e:
-                rep.warn(f"{short}: its linked geometry was left out ({e}); the component keeps no link")
+            source = tree.models[mid].file_path if mid in tree.models else ""
+            key = os.path.basename(source).lower() if source else short.lower()
+            parents = by_sub.get(key, {})
+            variants: list[tuple[str, str]] = []
+            seen: dict[str, int] = {}
+            selection: dict[str, int] = {}
+            states: dict[str, str] = {}
+            for cname in top.configurations:
+                entry = side.get(cname, {}).get(key, {})
+                states[cname] = entry.get("state", "normal")
+                subcfg = entry.get("config", "")
+                nested = parents.get(subcfg, {}) or parents.get(subcfg.lower(), {})
+                states_for_children = {k: v.get("state", "normal") for k, v in nested.items()}
+                wanted = {k: v.get("config", "") for k, v in nested.items() if v.get("config")}
+                leaves = _tree_leaves(tree, mid, index, here, step_for_config if wanted else step_for,
+                                      config_for=(lambda k, w=wanted: w.get(k)) if wanted else None,
+                                      states=states_for_children or None)
+                try:
+                    text = stepasm.StepAssembly(short).write(leaves) if leaves else None
+                except ValueError:
+                    text = None
+                if not text:
+                    continue
+                if text not in seen:
+                    seen[text] = len(variants)
+                    variants.append((subcfg or cname, text))
+                selection[cname] = seen[text]
+            if not variants or by is None:
+                rep.warn(f"{short}: its linked geometry was left out; the component keeps no link")
                 design["features"] = [f for f in design["features"] if f["id"] != fid]
                 design.get("links", {}).pop(str(cid), None)
                 rep.stats["subassemblies_linked"] = max(0, rep.stats.get("subassemblies_linked", 1) - 1)
                 continue
-            by["step"] = text
+            active_cfg = top.configurations[0]
+            active = selection.get(active_cfg, 0)
+            by["name"] = f"{short} ({variants[active][0]})" if len(variants) > 1 else short
+            by["step"] = variants[active][1]
+            by["suppressed"] = states.get(active_cfg, "normal") == "suppressed"
+            fids = [fid]
+            for cname, text in variants[1:]:
+                extra = nid()
+                fids.append(extra)
+                design["features"].append({"id": extra, "name": f"{short} ({cname})",
+                                           "suppressed": True, "component": cid, "type": "import",
+                                           "file": by.get("file", short), "step": text})
+            config_columns.extend({"suppress": f} for f in fids)
+            for cname in top.configurations:
+                hidden = states.get(cname, "normal") == "suppressed"
+                config_cells[cname].extend("true" if hidden or selection.get(cname, 0) != vi else "false"
+                                           for vi in range(len(variants)))
+        # Apply the measured per-configuration visibility to every feature of a split instance,
+        # including the alternate solids of a multi-configuration part.
+        for cid in sorted(vis_of_component):
+            pattern = vis_of_component[cid]
+            fids = [f["id"] for f in design["features"] if f.get("component") == cid]
+            for fid in fids:
+                col = next((i for i, c in enumerate(config_columns) if c.get("suppress") == fid), None)
+                if col is None:
+                    config_columns.append({"suppress": fid})
+                    col = len(config_columns) - 1
+                    for cname in top.configurations:
+                        config_cells[cname].append("false")
+                for cname in top.configurations:
+                    if not pattern.get(cname, True):
+                        config_cells[cname][col] = "true"
+            active = top.configurations[0]
+            for f in design["features"]:
+                if f.get("component") == cid:
+                    f["suppressed"] = not pattern.get(active, True)
         rep.stats.update(g)
     else:
         rep.warn("geometry not converted (--no-geometry): components hold structure and properties only")
     if "configs" not in design and len(top.configurations) > 1:
-        # Names without per-configuration geometry still become real SolidCraft configurations,
-        # so a person can see and activate them (F-007).
-        design["configs"] = {"columns": [],
-                             "rows": [{"id": nid(), "name": name, "cells": []} for name in top.configurations],
+        # Names become real SolidCraft configurations. When parts have same-named configurations,
+        # columns above switch their imported solids; other configurations keep the names only.
+        design["configs"] = {"columns": config_columns,
+                             "rows": [{"id": nid(), "name": name, "cells": config_cells.get(name, [])}
+                                      for name in top.configurations],
                              "active": top.configurations[0]}
     if hidden_paths:
         design["visibility"] = {"hidden_occurrences": hidden_paths}

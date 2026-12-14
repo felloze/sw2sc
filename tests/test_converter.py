@@ -85,10 +85,54 @@ class LinkContractTests(unittest.TestCase):
         self.assertAlmostEqual(solidcraft._tree_leaves(own, sub, Index(), "",
                                                        lambda path, name: "STEP:" + name)[0][2][3][0], 50.0)
 
+    def test_bom_state_overrides_a_stale_hidden_flag(self):
+        """A configuration's BOM says the part is shown even when the tree's flag says hidden."""
+        def ref(mid, name, hidden=False, suppressed=False):
+            return model.Reference(mid + name, name, 1, mid, "", suppressed, hidden, False, False,
+                                   [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])
+
+        def model_def(mid, kind, refs):
+            return model.ModelDef(mid, mid, "", mid + (".SLDASM" if kind == "ASSEMBLY" else ".SLDPRT"),
+                                  kind, None, refs)
+
+        part = "part"
+        tree = model.Tree({"top": model_def("top", "ASSEMBLY",
+                                            [ref(part, "p", hidden=True, suppressed=True)]),
+                           part: model_def(part, "PART", [])}, "top")
+
+        class Index:
+            def find(self, path, here):
+                return path
+
+        step = lambda path, name: "STEP:" + name
+        self.assertEqual(solidcraft._tree_leaves(tree, "top", Index(), "", step), [])
+        self.assertEqual(len(solidcraft._tree_leaves(tree, "top", Index(), "", step,
+                                                     states={part.lower() + ".sldprt": "normal"})), 1)
+        self.assertEqual(solidcraft._tree_leaves(tree, "top", Index(), "", step,
+                                                 states={part.lower() + ".sldprt": "suppressed"}), [])
+
     @unittest.skipUnless(os.name == "nt", "Windows drives")
     def test_vault_accepts_a_vault_on_another_drive(self):
         self.assertTrue(vault._within(r"D:\project", r"D:\project\parts"))
         self.assertFalse(vault._within(r"D:\project", r"C:\vault"))
+
+
+ASSEMBLY_CONFIG = os.path.join(ROOT, "plugin", "package", "sw2sc", "tests", "machine.SLDASM")
+
+
+@unittest.skipUnless(os.path.isfile(ASSEMBLY_CONFIG), "private multi-configuration assembly not copied")
+class AssemblyConfigurationTests(unittest.TestCase):
+    """An assembly configuration that shares a part's configuration name switches that part's solid."""
+
+    def test_same_named_part_configuration_gets_a_suppress_column(self):
+        design, _rep = solidcraft.convert(ASSEMBLY_CONFIG, feature_tree=False)
+        table = design.get("configs") or {}
+        rows = {r["name"]: r["cells"] for r in table.get("rows", [])}
+        self.assertGreater(len(table.get("columns", [])), 0)
+        self.assertTrue(rows)
+        self.assertTrue(all(len(cells) == len(table["columns"]) for cells in rows.values()))
+        self.assertNotEqual(rows["默认"], rows["4102E"])  # the frame uses its same-named part config
+        self.assertEqual(validate.validate(design), [])
 
 
 CONFIG_PART = os.path.join(ROOT, "plugin", "package", "sw2sc", "tests", "NC静簧.SLDPRT")
@@ -550,8 +594,10 @@ class GuiServerTests(unittest.TestCase):
             req.add_header("X-Token", token)
         if host:
             req.add_header("Host", host)
+        # A machine-wide proxy must not intercept loopback test traffic.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
-            with urllib.request.urlopen(req, timeout=10) as r:
+            with opener.open(req, timeout=10) as r:
                 return r.status, r.read()
         except urllib.error.HTTPError as e:
             return e.code, e.read()
@@ -575,8 +621,9 @@ class GuiServerTests(unittest.TestCase):
         import urllib.request
         req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", data=json.dumps(body).encode(),
                                      headers={"X-Token": self.token, "Content-Type": "application/json"})
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
-            with urllib.request.urlopen(req, timeout=10) as r:
+            with opener.open(req, timeout=10) as r:
                 return r.status, json.loads(r.read())
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read())

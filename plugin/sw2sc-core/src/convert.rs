@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use crate::features::{read, Feature};
 use crate::search::{rebuild, Outcome};
-use crate::step::{part_to_step, VERSION};
+use crate::step::{part_to_step, part_to_step_config, VERSION};
 use crate::stepasm::{mat_mul, Placement, StepAssembly};
 use crate::swfile::SwFile;
 use crate::verify::{fully_decoded, mismatch_signature, same, Evaluator};
@@ -500,6 +500,19 @@ pub fn convert_assembly(
     mut link_for: Option<&mut dyn FnMut(&str, &[u8]) -> Option<Linked>>,
 ) -> Result<(Value, Report), String> {
     let mut rep = Report::default();
+    let config_bytes = load(&format!("{file_name}.configs.json"));
+    let config_map: Option<Value> = config_bytes.and_then(|b| serde_json::from_slice(&b).ok());
+    let side = config_map.as_ref().and_then(|v| v.get("configs")).and_then(Value::as_object);
+    let by_sub = config_map.as_ref().and_then(|v| v.get("assemblies")).and_then(Value::as_object);
+    let shown_in_any = |parent: &str, child: &str| -> bool {
+        let key = |p: &str| p.rsplit(['\\', '/']).next().unwrap_or(p).to_ascii_lowercase();
+        let (parent, child) = (key(parent), key(child));
+        by_sub.map_or(false, |all| all.get(&parent).is_some_and(|configs| {
+            configs.as_object().is_some_and(|cfgs| cfgs.values().any(|row| {
+                row.get(&child).and_then(|v| v.get("state")).and_then(Value::as_str) == Some("normal")
+            }))
+        }))
+    };
     let xml = sw
         .xml(crate::model::TREE_STREAM)
         .ok_or_else(|| format!("{}: no assembly tree in this file", name))?;
@@ -585,6 +598,25 @@ pub fn convert_assembly(
     let mut linked_asm: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut linked_subs: Vec<(String, i64, i64)> = Vec::new();
     let mut unlinked: Vec<(i64, i64)> = Vec::new();
+    // Per-configuration visibility measured from SolidWorks. An instance that changes visibility
+    // gets its own component and Import feature, so the configuration table can suppress it.
+    let mut vis_by_occ: HashMap<String, HashMap<String, bool>> = HashMap::new();
+    if let Some(visible) = config_map.as_ref().and_then(|v| v.get("visibility")).and_then(Value::as_object) {
+        for (cn, rows) in visible {
+            if let Some(rows) = rows.as_object() {
+                for (occ, shown) in rows {
+                    if let Some(b) = shown.as_bool() {
+                        vis_by_occ.entry(occ.clone()).or_default().insert(cn.clone(), b);
+                    }
+                }
+            }
+        }
+    }
+    let split_visibility: HashMap<String, HashMap<String, bool>> = vis_by_occ.into_iter()
+        .filter(|(_, states)| states.values().collect::<std::collections::HashSet<_>>().len() > 1)
+        .collect();
+    let mut vis_of_component: HashMap<i64, HashMap<String, bool>> = HashMap::new();
+    let mut split_components: std::collections::HashSet<i64> = std::collections::HashSet::new();
 
     // A definition's component, made once: a part used four times is one component placed four
     // times, which is what SolidCraft's Browser and bill of materials want.
@@ -720,7 +752,42 @@ pub fn convert_assembly(
                          &format!("{}<{}>", r.name, r.number), &md.name, "missing_definition");
                 continue;
             }
-            let child_comp = component_for!(&r.model_ref, comp_id);
+            let mut child_comp = component_for!(&r.model_ref, comp_id);
+            let occ_name = format!("{}:{}", r.name, r.number);
+            if let Some(pattern) = split_visibility.get(&occ_name) {
+                if let Some(base) = components.get(&child_comp).cloned() {
+                    let new_cid = nid!();
+                    let base_name = base["name"].as_str().unwrap_or(&r.name).to_string();
+                    let mut split = base;
+                    split["id"] = json!(new_cid);
+                    split["name"] = json!(format!("{base_name} ({occ_name})"));
+                    components.insert(new_cid, split);
+                    if let Some(part) = part_files.get(&child_comp).cloned() {
+                        part_files.insert(new_cid, part);
+                    }
+                    if let Some((mid0, _, _)) = linked_subs.iter().find(|t| t.1 == child_comp).cloned() {
+                        let link0 = design.get("links").and_then(|v| v.get(child_comp.to_string())).cloned();
+                        let new_fid = nid!();
+                        let path = link0.as_ref().and_then(|v| v.get("path")).and_then(Value::as_str)
+                            .unwrap_or(&base_name).to_string();
+                        design["features"].as_array_mut().unwrap().push(json!({
+                            "id": new_fid, "name": base_name, "suppressed": false,
+                            "component": new_cid, "type": "import", "file": path, "step": "",
+                        }));
+                        if let Some(l0) = link0 {
+                            design["links"][new_cid.to_string()] = json!({
+                                "path": l0.get("path").cloned().unwrap_or(json!("")),
+                                "feature": new_fid,
+                                "file_sha256": l0.get("file_sha256").cloned().unwrap_or(json!("")),
+                            });
+                        }
+                        linked_subs.push((mid0, new_cid, new_fid));
+                    }
+                    vis_of_component.insert(new_cid, pattern.clone());
+                    split_components.insert(new_cid);
+                    child_comp = new_cid;
+                }
+            }
             let mut m = matrix(&r.transform);
             if !is_placement(&m) {
                 m = orthonormalise(&m);
@@ -743,13 +810,32 @@ pub fn convert_assembly(
                 rep.item("info", "Suppressed in SolidWorks", &format!("{}<{}>", r.name, r.number),
                          &md.name, "kept hidden");
             }
-            if r.hidden || r.suppressed {
+            let child_path = tree.get(&r.model_ref).map(|c| c.file_path.as_str()).unwrap_or("");
+            // Top-level suppressed instances have no configuration column of their own, so they
+            // need a global hidden path. Hidden-but-not-suppressed parts are the active-state flag
+            // of a configuration the BOM can show, and must stay visible.
+            let top_level = comp_id == 0;
+            if !split_components.contains(&child_comp)
+                && ((r.suppressed && top_level)
+                    || ((r.hidden || r.suppressed) && !shown_in_any(&md.file_path, child_path)))
+            {
                 hidden.push((comp_id, oid));
             }
             if !linked_asm.contains(&r.model_ref) {
                 queue.push_back((r.model_ref.clone(), child_comp, depth + 1));
             }
         }
+    }
+    let used: std::collections::HashSet<i64> = design["occurrences"].as_array().unwrap().iter()
+        .filter_map(|o| o["component"].as_i64()).collect();
+    components.retain(|k, _| used.contains(k));
+    part_files.retain(|k, _| used.contains(k));
+    linked_subs.retain(|t| used.contains(&t.1));
+    design["features"].as_array_mut().unwrap().retain(|f| {
+        f["component"].as_i64().is_some_and(|c| used.contains(&c))
+    });
+    if let Some(links) = design["links"].as_object_mut() {
+        links.retain(|k, _| k.parse::<i64>().is_ok_and(|c| used.contains(&c)));
     }
     design["components"] = json!(components.values().cloned().collect::<Vec<_>>());
 
@@ -784,25 +870,51 @@ pub fn convert_assembly(
         "parts_with_geometry": 0,
         "faces_left_out": 0,
     });
+    let mut config_columns: Vec<Value> = Vec::new();
+    let mut config_cells: HashMap<String, Vec<String>> = top_configs.iter()
+        .map(|n| (n.clone(), Vec::new())).collect();
     if with_geometry {
         let mut steps: HashMap<String, Option<String>> = HashMap::new();
         let mut left_out_total = 0i64;
         for (cid, (file, pname)) in part_files.iter() {
             let (cid, file, pname) = (*cid, file.clone(), pname.clone());
-            let Some(step) = part_step(&file, &pname, load, &mut cache, &mut steps, &mut rep, &mut left_out_total)
-            else {
-                continue;
-            };
             let got = match (link_for.as_mut(), cache.get(&file).and_then(|v| v.as_ref())) {
                 (Some(lf), Some(bytes)) => lf(&file, bytes),
                 _ => None,
             };
-            let fid = nid!();
             let file_name = match &got { Some((rel, _)) => rel.clone(), None => file.clone() };
-            design["features"].as_array_mut().unwrap().push(json!({
-                "id": fid, "name": pname, "suppressed": false, "component": cid,
-                "type": "import", "file": file_name, "step": step,
-            }));
+            let variants = assembly_part_variants(&file, &pname, &top_configs, side, load, &mut cache,
+                                                  &mut rep, &mut left_out_total);
+            let fid;
+            if let Some((variants, selection, states)) = variants {
+                let active = selection.first().copied().unwrap_or(0);
+                let mut fids = Vec::new();
+                for (vi, (cname, text)) in variants.iter().enumerate() {
+                    let id = nid!();
+                    fids.push(id);
+                    let hidden = states.first().is_some_and(|s| s == "suppressed");
+                    design["features"].as_array_mut().unwrap().push(json!({
+                        "id": id, "name": format!("{pname} ({cname})"), "suppressed": vi != active || hidden,
+                        "component": cid, "type": "import", "file": file_name, "step": text,
+                    }));
+                }
+                config_columns.extend(fids.iter().map(|f| json!({"suppress": f})));
+                for (cname, (vi, state)) in top_configs.iter().zip(selection.iter().zip(states.iter())) {
+                    config_cells.entry(cname.clone()).or_default().extend(
+                        (0..fids.len()).map(|k| if k == *vi && state != "suppressed" { "false".to_string() } else { "true".to_string() }));
+                }
+                fid = fids[active];
+            } else {
+                let Some(step) = part_step(&file, &pname, load, &mut cache, &mut steps, &mut rep, &mut left_out_total)
+                else {
+                    continue;
+                };
+                fid = nid!();
+                design["features"].as_array_mut().unwrap().push(json!({
+                    "id": fid, "name": pname, "suppressed": false, "component": cid,
+                    "type": "import", "file": file_name, "step": step,
+                }));
+            }
             match got {
                 Some((rel, sha)) => {
                     link_component(&mut design, cid, &rel, fid, &sha);
@@ -815,25 +927,77 @@ pub fn convert_assembly(
         // combined into one STEP. The reference takes this from the subassembly's design file; the
         // top file carries the same subtree, so it is taken from here instead.
         for (mid, cid, fid) in linked_subs.iter() {
-            let mut leaves: Vec<Placement> = Vec::new();
-            collect_leaves(
-                &tree, mid, &IDENTITY, 0, load, &mut cache, &mut steps, &mut rep, &mut left_out_total, &mut leaves,
-            );
+            let source = tree.models.get(mid).map(|m| m.file_path.as_str()).unwrap_or("");
+            let key = source.rsplit(['\\', '/']).next().unwrap_or("").to_ascii_lowercase();
+            let parents = by_sub.and_then(|m| m.get(&key)).and_then(Value::as_object);
             let short = match design["components"].as_array().unwrap().iter().find(|c| c["id"] == *cid) {
                 Some(c) => c["name"].as_str().unwrap_or("").to_string(),
                 None => String::new(),
             };
-            let known: HashMap<String, String> = steps.iter().filter_map(|(k, v)| v.clone().map(|v| (k.clone(), v))).collect();
-            match StepAssembly::new(&short).write(&leaves, &known) {
-                Ok(text) => {
-                    if let Some(f) = design["features"].as_array_mut().unwrap().iter_mut().find(|f| f["id"] == *fid) {
-                        f["step"] = json!(text);
+            let mut variants: Vec<(String, String)> = Vec::new();
+            let mut seen: HashMap<String, usize> = HashMap::new();
+            let mut selection: Vec<Option<usize>> = Vec::new();
+            let mut states: Vec<String> = Vec::new();
+            for cn in &top_configs {
+                let entry = side.and_then(|s| s.get(cn)).and_then(|v| v.get(&key));
+                states.push(entry.and_then(|v| v.get("state")).and_then(Value::as_str)
+                    .unwrap_or("normal").to_string());
+                let subcfg = entry.and_then(|v| v.get("config")).and_then(Value::as_str).unwrap_or("");
+                let nested = parents.and_then(|p| p.get(subcfg)
+                    .or_else(|| p.get(&subcfg.to_ascii_lowercase()))).and_then(Value::as_object);
+                let mut leaves: Vec<Placement> = Vec::new();
+                collect_leaves(&tree, mid, &IDENTITY, 0, load, &mut cache, &mut steps, &mut rep,
+                               &mut left_out_total, &mut leaves, nested);
+                let known: HashMap<String, String> = steps.iter()
+                    .filter_map(|(k, v)| v.clone().map(|v| (k.clone(), v))).collect();
+                if leaves.is_empty() {
+                    selection.push(None);
+                    continue;
+                }
+                match StepAssembly::new(&short).write(&leaves, &known) {
+                    Ok(text) => {
+                        let vi = if let Some(&vi) = seen.get(&text) {
+                            vi
+                        } else {
+                            let vi = variants.len();
+                            seen.insert(text.clone(), vi);
+                            variants.push((subcfg.to_string(), text));
+                            vi
+                        };
+                        selection.push(Some(vi));
+                    }
+                    Err(e) => {
+                        rep.item("degraded", "Subassembly geometry not written", &short, &e, "sub_link_step");
+                        selection.push(None);
                     }
                 }
-                Err(e) => {
-                    rep.item("degraded", "Subassembly geometry not written", &short, &e, "sub_link_step");
-                    unlinked.push((*cid, *fid));
-                }
+            }
+            if variants.is_empty() {
+                design["features"].as_array_mut().unwrap().retain(|f| f["id"] != *fid);
+                design["links"].as_object_mut().unwrap().remove(&cid.to_string());
+                unlinked.push((*cid, *fid));
+                continue;
+            }
+            let active = selection.first().copied().flatten().unwrap_or(0);
+            let mut fids = vec![*fid];
+            if let Some(f) = design["features"].as_array_mut().unwrap().iter_mut().find(|f| f["id"] == *fid) {
+                f["name"] = json!(if variants.len() > 1 { format!("{short} ({})", variants[active].0) } else { short.clone() });
+                f["step"] = json!(variants[active].1);
+                f["suppressed"] = json!(states.first().is_some_and(|s| s == "suppressed"));
+            }
+            for (vi, (cname, text)) in variants.iter().enumerate().skip(1) {
+                let id = nid!();
+                fids.push(id);
+                design["features"].as_array_mut().unwrap().push(json!({
+                    "id": id, "name": format!("{short} ({cname})"), "suppressed": true,
+                    "component": *cid, "type": "import", "file": short, "step": text,
+                }));
+            }
+            config_columns.extend(fids.iter().map(|f| json!({"suppress": f})));
+            for (cn, (vi, state)) in top_configs.iter().zip(selection.iter().zip(states.iter())) {
+                config_cells.entry(cn.clone()).or_default().extend((0..fids.len()).map(|k| {
+                    if state == "suppressed" || vi.is_none() || k != vi.unwrap() { "true".to_string() } else { "false".to_string() }
+                }));
             }
         }
         // A link whose Import feature did not survive is no link at all: `validate` requires a link
@@ -873,13 +1037,50 @@ pub fn convert_assembly(
             "links_unwritten",
         );
     }
+    let mut vis_ids: Vec<i64> = vis_of_component.keys().copied().collect();
+    vis_ids.sort();
+    for cid in vis_ids {
+        let pattern = &vis_of_component[&cid];
+        let fids: Vec<i64> = design["features"].as_array().unwrap().iter()
+            .filter(|f| f["component"].as_i64() == Some(cid))
+            .filter_map(|f| f["id"].as_i64()).collect();
+        for fid in fids {
+            let col = match config_columns.iter().position(|c| c["suppress"].as_i64() == Some(fid)) {
+                Some(i) => i,
+                None => {
+                    config_columns.push(json!({"suppress": fid}));
+                    let i = config_columns.len() - 1;
+                    for cn in &top_configs {
+                        config_cells.entry(cn.clone()).or_default().push("false".to_string());
+                    }
+                    i
+                }
+            };
+            for cn in &top_configs {
+                if !pattern.get(cn).copied().unwrap_or(true) {
+                    if let Some(cells) = config_cells.get_mut(cn) {
+                        if col < cells.len() {
+                            cells[col] = "true".to_string();
+                        }
+                    }
+                }
+            }
+        }
+        let active = top_configs.first().cloned().unwrap_or_default();
+        for f in design["features"].as_array_mut().unwrap().iter_mut() {
+            if f["component"].as_i64() == Some(cid) {
+                f["suppressed"] = json!(!pattern.get(&active).copied().unwrap_or(true));
+            }
+        }
+    }
     if design.get("configs").is_none() && top_configs.len() > 1 {
-        // Names without per-configuration geometry still become real SolidCraft configurations.
+        // Names become real configurations; same-named part configurations add suppress columns.
         let mut rows = Vec::new();
         for cname in &top_configs {
-            rows.push(json!({"id": nid!(), "name": cname, "cells": []}));
+            rows.push(json!({"id": nid!(), "name": cname,
+                             "cells": config_cells.get(cname).cloned().unwrap_or_default()}));
         }
-        design["configs"] = json!({"columns": [], "rows": rows, "active": top_configs[0]});
+        design["configs"] = json!({"columns": config_columns, "rows": rows, "active": top_configs[0]});
     }
     design["next_id"] = json!(next_id);
     rep.details = json!({"stats": stats});
@@ -955,6 +1156,133 @@ fn part_step(
     got
 }
 
+/// An assembly configuration that shares a name with one of a part's configurations selects that
+/// solid; the rest keep the part's first configuration. Ports `assembly_part_variants`.
+#[allow(clippy::too_many_arguments)]
+fn assembly_part_variants(
+    file: &str,
+    pname: &str,
+    top_configs: &[String],
+    side: Option<&serde_json::Map<String, Value>>,
+    load: &mut dyn FnMut(&str) -> Option<Vec<u8>>,
+    cache: &mut HashMap<String, Option<Vec<u8>>>,
+    rep: &mut Report,
+    left_out: &mut i64,
+) -> Option<(Vec<(String, String)>, Vec<usize>, Vec<String>)> {
+    if top_configs.len() < 2 {
+        return None;
+    }
+    let bytes = match cache.get(file) {
+        Some(found) => found.clone(),
+        None => {
+            let got = load(file);
+            cache.insert(file.to_string(), got.clone());
+            got
+        }
+    }?;
+    let sw = SwFile::from_bytes(file, &bytes).ok()?;
+    let keywords = sw.xml(KEYWORDS_STREAM).unwrap_or_default();
+    let (_, names, _) = crate::model::parse_keywords(&keywords);
+    let ids = crate::model::parse_config_ids(&keywords);
+    let mut texts: Vec<(String, String)> = Vec::new();
+    for (name, idx) in names.iter().zip(ids.iter()) {
+        let (step, warnings, out) = part_to_step_config(&sw, pname, Some(*idx));
+        for w in warnings.iter().filter(|w| !w.starts_with("face ")) {
+            rep.item("info", "Notes from reading the geometry", pname, w, "geometry");
+        }
+        if out > 0 {
+            rep.item("degraded", "Faces left out of the solid", pname,
+                     &format!("{out} faces left out; the body will be open"), "faces_left_out");
+            *left_out += out as i64;
+        }
+        if let Some(t) = step {
+            texts.push((name.clone(), t));
+        }
+    }
+    if texts.is_empty() {
+        return None;
+    }
+    let key = file.rsplit(['\\', '/']).next().unwrap_or(file).to_ascii_lowercase();
+    let mut variants: Vec<(String, String)> = Vec::new();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut states: Vec<String> = Vec::new();
+    let selection: Vec<usize> = top_configs.iter().map(|cn| {
+        let entry = side.and_then(|s| s.get(cn)).and_then(|v| v.get(&key));
+        let wanted = entry.and_then(|v| v.get("config")).and_then(Value::as_str)
+            .filter(|w| !w.is_empty()).unwrap_or_else(|| if texts.iter().any(|(n, _)| n == cn) { cn } else { "" });
+        let state = entry.and_then(|v| v.get("state")).and_then(Value::as_str).unwrap_or("normal").to_string();
+        states.push(state);
+        let chosen = texts.iter().find(|(n, _)| n == wanted)
+            .or_else(|| texts.iter().find(|(n, _)| n == &names[0]))
+            .unwrap_or(&texts[0]);
+        let vi = if let Some(&vi) = seen.get(&chosen.1) {
+            vi
+        } else {
+            let vi = variants.len();
+            seen.insert(chosen.1.clone(), vi);
+            variants.push(chosen.clone());
+            vi
+        };
+        vi
+    }).collect();
+    let switching = variants.len() > 1 || states.iter().any(|s| s == "suppressed");
+    switching.then_some((variants, selection, states))
+}
+
+/// A part's solid under one named configuration, for composing a linked subassembly from a BOM
+/// sidecar. Port of `step_for_config` in `solidcraft.py`.
+fn part_step_named(
+    file: &str,
+    pname: &str,
+    cname: &str,
+    load: &mut dyn FnMut(&str) -> Option<Vec<u8>>,
+    cache: &mut HashMap<String, Option<Vec<u8>>>,
+    steps: &mut HashMap<String, Option<String>>,
+    rep: &mut Report,
+    left_out: &mut i64,
+) -> Option<String> {
+    let bytes = match cache.get(file) {
+        Some(found) => found.clone(),
+        None => {
+            let got = load(file);
+            cache.insert(file.to_string(), got.clone());
+            got
+        }
+    }?;
+    let sw = SwFile::from_bytes(file, &bytes).ok()?;
+    let keywords = sw.xml(KEYWORDS_STREAM).unwrap_or_default();
+    let (_, names, _) = crate::model::parse_keywords(&keywords);
+    let ids = crate::model::parse_config_ids(&keywords);
+    let idx = names.iter().position(|n| n == cname).and_then(|i| ids.get(i).copied());
+    let (mut step, warnings, out) = part_to_step_config(&sw, pname, idx);
+    if step.is_none() {
+        // SolidWorks can use a configuration with no saved solid of its own. An "装配"
+        // configuration is normally mirrored by a "图纸" one of the same design; prefer that
+        // before the first solid so the moving contact takes the pose the owner confirmed.
+        let twin = cname.strip_suffix("装配").map(|s| format!("{s}图纸"));
+        let fallback_idx = twin.as_ref().and_then(|t| names.iter().position(|n| n == t))
+            .and_then(|i| ids.get(i).copied())
+            .or_else(|| ids.first().copied().filter(|f| idx != Some(*f)));
+        if let Some(fallback) = fallback_idx {
+            step = part_to_step_config(&sw, pname, Some(fallback)).0;
+            let label = names.iter().zip(&ids).find(|(_, id)| **id == fallback)
+                .map(|(n, _)| n.as_str()).unwrap_or("first");
+            rep.item("degraded", "No saved solid for configuration", pname,
+                     &format!("{cname}: using {label}"), "config_no_solid");
+        }
+    }
+    for w in warnings.iter().filter(|w| !w.starts_with("face ")) {
+        rep.item("info", "Notes from reading the geometry", pname, w, "geometry");
+    }
+    if out > 0 {
+        rep.item("degraded", "Faces left out of the solid", pname,
+                 &format!("{out} faces left out; the body will be open"), "faces_left_out");
+        *left_out += out as i64;
+    }
+    steps.insert(file.to_string(), step.clone());
+    step
+}
+
 /// Every part placement inside a definition, in that definition's own frame, with the hidden and
 /// suppressed instances left out. Port of `stepasm.leaf_placements`: the reference walks the design
 /// it wrote for the subassembly, this walks the subtree the top file carries, in the same order
@@ -971,6 +1299,7 @@ fn collect_leaves(
     rep: &mut Report,
     left_out: &mut i64,
     out: &mut Vec<Placement>,
+    nested: Option<&serde_json::Map<String, Value>>,
 ) {
     let md = match tree.get(mid) {
         Some(x) => x.clone(),
@@ -987,8 +1316,23 @@ fn collect_leaves(
         return;
     }
     for r in &md.refs {
-        if r.hidden || r.suppressed || !tree.has(&r.model_ref) {
+        if !tree.has(&r.model_ref) {
             continue;
+        }
+        let child = match tree.get(&r.model_ref) {
+            Some(x) => x,
+            None => continue,
+        };
+        let base = crate::model::base_name(&child.file_path).to_string();
+        let key = child.file_path.rsplit(['\\', '/']).next().unwrap_or(&base).to_ascii_lowercase();
+        let entry = nested.and_then(|n| n.get(&key));
+        // The tree's flag is the state under one configuration. A BOM sidecar says what the
+        // selected configuration actually shows, so `normal` there must bring the part back.
+        match entry.and_then(|v| v.get("state")).and_then(Value::as_str) {
+            Some("suppressed") => continue,
+            Some(_) => {}
+            None if r.hidden || r.suppressed => continue,
+            None => {}
         }
         let mut placed = matrix(&r.transform);
         if !is_placement(&placed) {
@@ -998,14 +1342,9 @@ fn collect_leaves(
             }
         }
         let at = mat_mul(m, &placed);
-        let child = match tree.get(&r.model_ref) {
-            Some(x) => x,
-            None => continue,
-        };
-        let base = crate::model::base_name(&child.file_path).to_string();
         let is_asm = child.doc_type.eq_ignore_ascii_case("Assembly") || base.to_lowercase().ends_with(".sldasm");
         if is_asm {
-            collect_leaves(tree, &r.model_ref, &at, depth + 1, load, cache, steps, rep, left_out, out);
+            collect_leaves(tree, &r.model_ref, &at, depth + 1, load, cache, steps, rep, left_out, out, nested);
             continue;
         }
         let short = if child.file_path.is_empty() {
@@ -1013,7 +1352,13 @@ fn collect_leaves(
         } else {
             crate::model::document_name(&child.file_path)
         };
-        if part_step(&base, &short, load, cache, steps, rep, left_out).is_some() {
+        let wanted = entry.and_then(|v| v.get("config")).and_then(Value::as_str).unwrap_or("");
+        let got = if wanted.is_empty() {
+            part_step(&base, &short, load, cache, steps, rep, left_out)
+        } else {
+            part_step_named(&base, &short, wanted, load, cache, steps, rep, left_out)
+        };
+        if got.is_some() {
             // named as the reference names it: by the document, not by the instance, so the same
             // part reads the same wherever it is placed
             out.push(Placement { name: short, key: base, mat: at });

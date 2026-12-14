@@ -90,6 +90,10 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Vault paths work when the source and the vault sit on different drives: `commonpath` used to
   raise instead of answering false in `import_tree` and the GUI's folder check. Both now use one
   containment helper that treats another drive as outside.
+- Test harness fixes for this Windows box: the GUI server tests bypass the machine-wide Windows
+  proxy for loopback requests instead of receiving its 404, and `part_runner` writes progress
+  through the console encoding with replacement rather than raising on a kernel epsilon in a GBK
+  console. All 207 Python tests pass here now (40 skipped).
 - **Part configurations are converted, not just named** (F-007/F-013). KeyWords' `<Configuration
   id>` maps each name to its `Config-N-*` streams, so Python and Rust read that configuration's
   saved solid and feature stream instead of always the first. A part with more than one solid now
@@ -98,6 +102,26 @@ Each release has a survey log in `logs/survey-<version>.md`.
   configuration rows with names only. Checked on a private two-configuration part in both the
   Python and plugin paths: the same names, suppressed features and rows, and in the kernel the two
   configurations measure different solids, switching correctly when a row is activated.
+- Assemblies carry that switching into linked parts: when an assembly configuration has the same
+  name as a configuration of a part, the part's saved solid for that name is written as another
+  import feature and selected by the assembly's configuration table. Python and Rust produce the
+  same columns and cells; in the kernel, switching `4102E` changed the measured volume while the
+  default row was unchanged. This is name matching, not a decoded per-occurrence map: a
+  configuration whose only difference is which components are shown still does not change the
+  model.
+- Assembly configuration switching can use an optional offline sidecar:
+  `tools/config_map.py` turns a per-configuration BOM CSV into
+  `<assembly>.SLDASM.configs.json` with each child's configuration, suppression state and an
+  optional per-instance `visibility` map. Python and the plugin read that JSON directly; neither
+  starts SolidWorks, and no COM code is shipped. The sidecar carries every parent assembly, so a
+  linked subassembly composes its STEP from the child configuration each parent selects. An
+  instance whose visibility changes gets its own component and Import feature plus a suppress
+  column, so the shell is hidden in `默认`/`4102E`/`铆动簧`, visible in `4102E双脚`/`铆触点`;
+  all three PINs are visible in `4102E`, `PIN:2` is hidden in `4102E双脚`, and `PIN:3` is hidden
+  in `默认`/`铆动簧`/`铆触点`. A named configuration with no saved solid uses its `图纸` twin
+  when one exists (`4102A-铆触点装配` → `4102A-铆触点图纸`), otherwise the first solid. Rows
+  without a sidecar still use same-name matching only. Both paths produce identical 13-column
+  tables and no global hidden block.
 - **Correction to the 0.18.0 Draft/Move Face claim (F-046):** that release note said both paths
   converted those features using faces found from the part's own solid. The current tree does not:
   Python still fills `final_planes` from `_tagged_faces` (saved-solid evidence), while Rust marks

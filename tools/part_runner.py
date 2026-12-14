@@ -23,6 +23,17 @@ import subprocess
 import sys
 import threading
 import time
+
+
+def _printable(value) -> str:
+    """Console encodings differ (GBK here cannot print the kernel's epsilon), but the JSONL
+    result keeps the original text. Progress output must never be able to fail a whole batch."""
+    text = str(value)
+    enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+    try:
+        return text.encode(enc, errors="replace").decode(enc, errors="replace")
+    except (LookupError, TypeError, ValueError):
+        return text.encode("ascii", errors="backslashreplace").decode("ascii")
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -73,7 +84,7 @@ def run_parts(paths: list[str], worker_cmd, jobs: int = 20, timeout: int = 900,
         with lock:
             name = label(p) if label else os.path.basename(p)
             state = res.get("error") or ("ok" if res.get("match", res.get("status")) else "no")
-            print(f"[{i + 1}/{len(paths)}] {res['seconds']:6.0f}s {name}: {state}", flush=True)
+            print(f"[{i + 1}/{len(paths)}] {res['seconds']:6.0f}s {_printable(name)}: {_printable(state)}", flush=True)
             if fh:
                 fh.write(json.dumps(res, default=str) + "\n")
                 fh.flush()
