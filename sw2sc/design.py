@@ -33,8 +33,8 @@ def sketch_feature(sk: Sketch, fid: int, constraints: bool = True) -> dict:
     def pt(pid):
         if pid not in index:
             u, v = sk.points[pid]
-            if pid == 1 and abs(u) < 1e-12 and abs(v) < 1e-12:
-                index[pid] = 0          # SolidWorks' point 1 is the sketch origin: SolidCraft's fixed origin
+            if (pid == 1 or pid in sk.origin_points) and abs(u) < 1e-12 and abs(v) < 1e-12:
+                index[pid] = 0          # SolidWorks' point 1 and an external origin ref are the sketch origin
                 return 0
             index[pid] = len(pts)
             pts.append({"fixed": False, "id": f"p{pid}", "pos": [u * 1000, v * 1000]})
@@ -81,7 +81,8 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
     sk.dims_skipped = []
     sk.offsets = []
     offset_done: set = set()
-    origin = [0] + [pid for pid, (u, v) in P.items() if pid == 1 and abs(u) < 1e-12 and abs(v) < 1e-12]
+    origin = [0] + [pid for pid, (u, v) in P.items()
+                    if (pid == 1 or pid in sk.origin_points) and abs(u) < 1e-12 and abs(v) < 1e-12]
     origin_horizontal = (sk.origin_external and ("line", 0) not in sk.curve_of and
                          any(pid != 0 and abs(u) < 1e-12 and abs(v) < 1e-12 for pid, (u, v) in P.items()) and
                          any(t == 4 and any(group == [("line", 0)] for group in groups) for t, groups in sk.relations))

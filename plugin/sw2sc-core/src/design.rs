@@ -65,13 +65,14 @@ pub fn sketch_feature(sk: &mut Sketch, fid: i64, constraints: bool) -> Value {
     let mut pts: Vec<Value> = vec![json!({"fixed": true, "id": "origin", "pos": [0.0, 0.0]})];
     let mut index: IndexMap<u32, usize> = IndexMap::new();
     let points = sk.points.clone();
+    let origin_points = sk.origin_points.clone();
     let pt = |pid: u32, pts: &mut Vec<Value>, index: &mut IndexMap<u32, usize>| -> usize {
         if let Some(&i) = index.get(&pid) {
             return i;
         }
         let (u, v) = points[&pid];
-        if pid == 1 && u.abs() < 1e-12 && v.abs() < 1e-12 {
-            index.insert(pid, 0); // SolidWorks' point 1 is the sketch origin: SolidCraft's fixed origin
+        if (pid == 1 || origin_points.contains(&pid)) && u.abs() < 1e-12 && v.abs() < 1e-12 {
+            index.insert(pid, 0); // SolidWorks' point 1 and an external origin ref are the sketch origin
             return 0;
         }
         let i = pts.len();
@@ -179,7 +180,7 @@ fn run_dims(sk: &mut Sketch, dims: &[crate::features::Dim], index: &IndexMap<u32
     p.entry(0).or_insert((0.0, 0.0));
     let order = if sk.point_order.is_empty() { sk.points.keys().copied().collect::<Vec<_>>() } else { sk.point_order.clone() };
     let mut origin: Vec<u32> = vec![0];
-    origin.extend(p.iter().filter(|(pid, (u, v))| **pid == 1 && u.abs() < 1e-12 && v.abs() < 1e-12).map(|(k, _)| *k));
+    origin.extend(p.iter().filter(|(pid, (u, v))| (**pid == 1 || sk.origin_points.contains(*pid)) && u.abs() < 1e-12 && v.abs() < 1e-12).map(|(k, _)| *k));
     let pidx = |pid: u32| -> Option<usize> { if origin.contains(&pid) { Some(0) } else { index.get(&pid).copied() } };
     for d in dims.iter().cloned() {
         let mut curve_seen = HashSet::new();
@@ -553,7 +554,7 @@ fn sketch_constraints(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &mu
     sk.offsets = vec![];
     let mut offset_done: HashSet<String> = HashSet::new();
     let mut origin: Vec<u32> = vec![0];
-    origin.extend(p.iter().filter(|(pid, (u, v))| **pid == 1 && u.abs() < 1e-12 && v.abs() < 1e-12).map(|(k, _)| *k));
+    origin.extend(p.iter().filter(|(pid, (u, v))| (**pid == 1 || sk.origin_points.contains(*pid)) && u.abs() < 1e-12 && v.abs() < 1e-12).map(|(k, _)| *k));
     let origin_horizontal = sk.origin_external && !sk.curve_of.contains_key(&curve_key("line", 0))
         && p.iter().any(|(pid, (u, v))| *pid != 0 && u.abs() < 1e-12 && v.abs() < 1e-12)
         && sk.relations.iter().any(|r| r.kind == 4 && r.groups.iter().any(|g| g.len() == 1 && g[0].cls == "line" && g[0].id == 0));
@@ -2216,6 +2217,23 @@ mod tests {
         let written = sketch_feature(&mut sk, 1, true);
         assert_eq!(sk.relations_skipped, 0);
         assert_eq!(written["sketch"]["constraints"][0]["type"], "vertical");
+    }
+
+    #[test]
+    fn external_origin_reference_point_is_written_as_the_fixed_origin() {
+        let mut sk = Sketch::new("S", 0);
+        sk.points.extend([(8, (0.0, 0.0)), (9, (0.015, 0.0)), (10, (0.0, 0.0))]);
+        sk.lines = vec![(8, 9)];
+        sk.origin_points.insert(10);
+        sk.raw_point_ids = vec![Some(8), Some(9), Some(10)];
+        sk.relations = vec![crate::features::Relation { kind: 9, groups: vec![vec![
+            Handle { cls: "point".into(), id: 2 }, Handle { cls: "point".into(), id: 0 },
+        ]] }];
+        sk.add_plane(&(crate::features::FRONT, [0.0; 3]), "test", false);
+        let written = sketch_feature(&mut sk, 1, true);
+        let ids: Vec<&str> = written["sketch"]["points"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["origin", "p8", "p9"]);
+        assert_eq!(written["sketch"]["constraints"][0], json!({"type": "coincident", "p": 0, "q": 1, "id": "k1"}));
     }
 
     #[test]

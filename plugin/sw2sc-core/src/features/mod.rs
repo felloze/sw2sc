@@ -189,6 +189,8 @@ pub struct Sketch {
     pub relations_skipped: usize,
     pub relations_written: usize,
     pub raw_point_ids: Vec<Option<u32>>,
+    /// External reference point ids at the sketch origin.
+    pub origin_points: BTreeSet<u32>,
     pub srec_geom: HashMap<(String, u16), (u32, u32, Option<u32>)>,
     pub srec_of: HashMap<(String, u16), String>,
     /// An external Point1@Origin declaration is present.

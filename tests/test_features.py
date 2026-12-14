@@ -460,6 +460,31 @@ class SavedSketchGeometryTests(unittest.TestCase):
         self.assertEqual(sk.relations_skipped, 0)
         self.assertEqual([c["type"] for c in written["sketch"]["constraints"]], ["vertical"])
 
+    def test_external_origin_reference_point_is_written_as_the_fixed_origin(self):
+        sk = sketch({8: (0, 0), 9: (15, 0), 10: (0, 0)}, lines=[(8, 9)])
+        sk.origin_points = {10}
+        sk.raw_point_ids = [8, 9, 10]
+        sk.relations = [(9, [[("point", 2), ("point", 0)]])]
+        written = features.sketch_feature(sk, 1)
+        self.assertEqual([p["id"] for p in written["sketch"]["points"]], ["origin", "p8", "p9"])
+        self.assertEqual(written["sketch"]["constraints"][0],
+                         {"type": "coincident", "p": 0, "q": 1, "id": "k1"})
+
+    def test_iron_core_sketch_anchors_geometry_to_origin(self):
+        from sw2sc.swfile import SwFile
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                            "plugin", "package", "sw2sc", "tests", "铁心.SLDPRT")
+        if not os.path.isfile(path):
+            self.skipTest("fixture not copied")
+        sk = next(f for f in features.read(SwFile(path)) if f.name == "草图1").sketch
+        self.assertEqual(sk.origin_points, {10})
+        written = features.sketch_feature(sk, 1)
+        self.assertNotIn("p10", [p["id"] for p in written["sketch"]["points"]])
+        con = [c for c in written["sketch"]["constraints"] if c.get("type") == "coincident"]
+        self.assertEqual([(c["p"], c["q"]) for c in con], [(0, 1)])
+        self.assertEqual(sk.dims_skipped, [])
+        self.assertEqual(sk.relations_skipped, 0)
+
     def test_contour_filter_preserves_positional_dimension_references(self):
         sk = sketch({9: (99, 0), 20: (0, 0), 4: (5, 0), 8: (10, 0)}, lines=[(20, 4), (4, 8)])
         sk.dims = [("D5", "sgPntPntDist", 0.005, [("sgPointHandle", 1), ("sgPointHandle", 2)])]

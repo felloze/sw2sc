@@ -23,6 +23,7 @@ pub fn class_tags(recs: &[crate::archive::Record]) -> Tags {
 
 const LINE: &str = "sgLineHandle";
 const ARC: &str = "sgArcHandle";
+const EXT_REF: &[u8] = b"moSketchExtRef_w";
 const ORIGIN_NAME: &[u8] = &[80, 0, 111, 0, 105, 0, 110, 0, 116, 0, 49, 0, 64, 0, 79, 0, 114, 0, 105, 0, 103, 0, 105, 0, 110, 0];
 
 fn hypot(a: (f64, f64), c: (f64, f64)) -> f64 {
@@ -311,6 +312,7 @@ fn read_sketch_once(
             }
         }
         sk.raw_point_ids = raw_ids;
+        origin_ref_points(b, sk, s, e);
         // the curve records' own id space: relation handles sometimes number curves by these
         // cids rather than by the point handles' curve ids (measured on the samples)
         let mut srec_geom: HashMap<(String, u16), (u32, u32, Option<u32>)> = HashMap::new();
@@ -1408,6 +1410,8 @@ pub fn select_sketch_loops(sk: &Sketch, loops: &[Vec<String>]) -> Sketch {
     }
     used.remove(&0);
     out.points.retain(|pid, _| used.contains(pid));
+    let kept_points = &out.points;
+    out.origin_points.retain(|pid| kept_points.contains_key(pid));
     out.offsets.clear();
     out
 }
@@ -2159,6 +2163,39 @@ enum Ent {
     S(u32, u16, u16, u16, [u16; 6]),
 }
 
+/// Point records carrying an external sketch reference at the origin: SolidWorks stores an
+/// origin relation's point that way. They are the fixed origin, not floating sketch points.
+fn origin_ref_points(b: &[u8], sk: &mut Sketch, s: usize, e: usize) {
+    let mut at = find_in(b, EXT_REF, s, e);
+    while let Some(i) = at {
+        let mut j = s.max(4);
+        let mut last = None;
+        while j < i {
+            let Some(h) = find_in(b, &[0xff, 0xff], j, i) else { break };
+            if h + 37 <= b.len()
+                && b[h + 2] <= 0x40 && b[h + 3] == 0 && (1..=8).contains(&b[h + 4])
+                && b[h + 5..h + 13] == [0xff; 8]
+                && b[h + 13..h + 17] == [0x00, 0x00, 0x80, 0xbf]
+                && b[h + 33..h + 35] == [0x80, 0xbf]
+            {
+                last = Some(h);
+                j = h + 13;
+            } else {
+                j = h + 1;
+            }
+        }
+        if let Some(h) = last.filter(|h| *h >= 4) {
+            let pid = u32_at(b, h - 4);
+            if let Some(&(u, v)) = sk.points.get(&pid) {
+                if u.abs() < 1e-12 && v.abs() < 1e-12 {
+                    sk.origin_points.insert(pid);
+                }
+            }
+        }
+        at = find_in(b, EXT_REF, i + 1, e);
+    }
+}
+
 /// A sketch's point and curve records in order (see the Python `_entities`).
 /// Ported from cadkit-kernel crates/ck-sldprt/src/sketch.rs `entities`, MIT OR Apache-2.0.
 fn entities(b: &[u8], s: usize, e: usize) -> Vec<Ent> {
@@ -2704,6 +2741,21 @@ mod tests {
         assert_eq!(sk.curve_of.clone().into_iter().collect::<Vec<_>>(), [(("line".into(), 10), "l1".into()), (("line".into(), 20), "l2".into())]);
         crate::design::sketch_feature(&mut sk, 1, true);
         assert_eq!(sk.params[0]["name"], "S_D1");
+    }
+
+    #[test]
+    fn external_origin_reference_point_is_marked() {
+        let mut sk = Sketch::new("S", 0);
+        sk.points.insert(10, (0.0, 0.0));
+        let mut b = 10u32.to_le_bytes().to_vec();
+        b.extend_from_slice(&[0xff, 0xff, 0x1f, 0x00, 0x01]);
+        b.extend_from_slice(&[0xff; 8]);
+        b.extend_from_slice(&[0x00, 0x00, 0x80, 0xbf]);
+        b.extend_from_slice(&[0u8; 16]);
+        b.extend_from_slice(&[0x80, 0xbf, 0x00, 0x00]);
+        b.extend_from_slice(b"moSketchExtRef_w");
+        origin_ref_points(&b, &mut sk, 0, b.len());
+        assert_eq!(sk.origin_points.into_iter().collect::<Vec<_>>(), [10]);
     }
 
     #[test]

@@ -171,6 +171,7 @@ class Sketch:
     relations_skipped: int = 0                        # relations not written
     relations_written: int = 0                        # relations written as constraints
     raw_point_ids: list = field(default_factory=list)  # point id at each point-record position
+    origin_points: set = field(default_factory=set)    # external reference point ids at the sketch origin
     srec_geom: dict = field(default_factory=dict)      # (kind, curve-record id) -> (pa, pc)
     srec_of: dict = field(default_factory=dict)        # (kind, curve-record id) -> emitted curve id
     origin_external: bool = False                   # an external Point1@Origin declaration is present

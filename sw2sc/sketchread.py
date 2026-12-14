@@ -323,6 +323,7 @@ def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned:
         if ok and x[1] not in sk.points:
             sk.points[x[1]] = (x[2], x[3])
     sk.raw_point_ids = raw_ids
+    _origin_ref_points(b, sk, s, e)
     # the curve records' own id space: relation handles sometimes number curves by these cids
     # rather than by the point handles' curve ids (measured on the samples)
     srec_geom = {}
@@ -379,6 +380,34 @@ def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned:
     _recover_axis_operands(b, sk, s, e)
     _centres_from_relations(sk)
     return tags, listed
+
+
+def _origin_ref_points(b: bytes, sk: Sketch, s: int, e: int) -> None:
+    """Point records carrying an external sketch reference at the origin (moSketchExtRef_w):
+    SolidWorks stores an origin relation's point that way. They are the fixed origin, not
+    floating sketch points."""
+    at = b.find(b"moSketchExtRef_w", s, e)
+    while at >= 0:
+        last = None
+        j = max(s, 4)
+        while True:
+            h = b.find(b"\xff\xff", j, at)
+            if h < 0 or h + 37 > len(b):
+                break
+            if (b[h + 2] <= 0x40 and b[h + 3] == 0 and 1 <= b[h + 4] <= 8
+                    and b[h + 5:h + 13] == b"\xff" * 8
+                    and b[h + 13:h + 17] == b"\x00\x00\x80\xbf"
+                    and b[h + 33:h + 35] == b"\x80\xbf"):
+                last = h
+                j = h + 13
+            else:
+                j = h + 1
+        if last is not None and last >= 4:
+            pid = struct.unpack_from("<I", b, last - 4)[0]
+            pt = sk.points.get(pid)
+            if pt is not None and abs(pt[0]) < 1e-12 and abs(pt[1]) < 1e-12:
+                sk.origin_points.add(pid)
+        at = b.find(b"moSketchExtRef_w", at + 1, e)
 
 
 def _dimensioned_circles(sk: Sketch) -> None:
@@ -636,6 +665,7 @@ def select_sketch_loops(sk: Sketch, loops: list | None) -> Sketch:
             out.relations.append((kind, kept))
     used.discard(0)
     out.points = {pid: point for pid, point in sk.points.items() if pid in used}
+    out.origin_points = {pid for pid in sk.origin_points if pid in out.points}
     out.offsets = []
     return out
 
