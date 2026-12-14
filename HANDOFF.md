@@ -2,8 +2,8 @@
 
 日期：2026-12-14  
 分支：`feature/asm-import`  
-最新提交：`4a611a6 Remove SolidWorks COM dependency from config import`  
-工作区：已跟踪文件干净；有 4 个未提交的新文件（见 §9）。
+最新提交：`79b95ed Try the other turn of a cut's sketch frame`  
+工作区：干净；`plugin/sw2sc.zip` 已按当前源码重编（zip 不入库）。
 
 ---
 
@@ -11,272 +11,165 @@
 
 这个仓库做两件事：
 
-1. **Python 转换器**：把 SolidWorks `.sldprt/.sldasm` 转成 SolidCraft `.solidcraft` 设计 JSON。  
-   支持零件/装配、配置、链接、原生特征树重建、vault、GUI、survey。
-2. **Rust WASM 插件**：在 SolidCraft 里直接打开 `.sldprt/.sldasm`，输出一个 SolidCraft 设计。  
-   插件只做 importer，不写原生特征树；几何以 STEP 文本内嵌。
+1. **Python 转换器**：把 SolidWorks `.sldprt/.sldasm` 转成 SolidCraft `.solidcraft` 设计 JSON。
+2. **Rust WASM 插件**：在 SolidCraft 里直接打开 `.sldprt/.sldasm`，输出设计 + 导入报告；插件本身仍以 STEP 内嵌实体为主，不写原生特征树。
 
-当前最重要的事实：
+本轮（两个提交）做完的事：
 
-- **插件运行时不依赖 SolidWorks COM**，仓库里没有 COM 代码。
-- 子件配置来自 `.SLDASM` 自身 `COMPINSTANCETREE` 中每个实例的 `swConfigurationName`，退化为同名配置匹配；显隐只来自文件内 `swHidden/swSuppressed`。sidecar 已完全移除，不再读取或生成 `<assembly>.SLDASM.configs.json`。
-- Python 完整测试：**208 项通过，40 skipped**。
-- 插件已编译：`plugin/sw2sc.zip`，`plugin check` 为 **0 error / 1 warning**（申请 1024 MiB，超过默认 128 MiB）。
-- R2 POC 已跑通：cadkit 的 `ck-part` 原生特征可以直接转成 SolidCraft 原生特征，不经过 STEP；但只是 POC，未接入主路径。
+- **草图文字**：解析 `sgTextHandle` / `moDimText_c` / `utCharFormat_c`，写成 SolidCraft 原生文字 link；SolidCraft 用同一字体自己画字。
+- **线性阵列方向**：从 `moLineRef_w` / `moEdgeRef_c` 解出方向边，取引用特征草图直线的方向，搜索时先于世界轴尝试。
+- **中文特征名**：`凸台` / `切除` 计入 `alt_kind`；凸台被读成切除时同时试 `join` 和 `new_body`。
+- **切除草图帧翻转**：`flipframe:<草图>` 候选，处理面平面 x/y 方向符号读反的情况。
+
+测试状态（本轮实际跑过的）：
+
+- `python -m unittest tests.test_features`：**73 项通过，6 skipped**。
+- `cargo test -p sw2sc-core --lib`：**102 项通过**。
+- `solidcraft-cli plugin check sw2sc.zip`：**0 error / 1 warning**（1024 MiB 内存，预期）。
+- 完整 Python 套件本轮**未重跑**。
 
 ---
 
-## 2. 当前架构
+## 2. 本轮改动与验证
 
-### 2.1 Python 路径
+### 2.1 草图文字（Python + Rust）
 
-```text
-.sldprt/.sldasm
-  -> sw2sc/model.py         文档、配置、装配树
-  -> sw2sc/features.py      SolidWorks 特征/草图读取
-  -> sw2sc/geometry.py      Parasolid -> STEP
-  -> sw2sc/solidcraft.py    SolidCraft 设计 JSON
-  -> sw2sc/verify.py        候选搜索/重建验证
-  -> sw2sc/vault.py         整套目录导入 + 链接
-  -> sw2sc/gui.py           本地 GUI
+改动文件：
+
+| 侧 | 文件 | 内容 |
+|---|---|---|
+| Python | `sw2sc/features.py` | `SketchText` dataclass、`Sketch.text` |
+| Python | `sw2sc/sketchread.py` | `_read_text` / `_named_string` / `_string_at` / `_doubles_at`，替换原来“text 不转换”的 problem |
+| Python | `sw2sc/design.py` | `text_link`，写 sketch 的 `links` |
+| Rust | `plugin/sw2sc-core/src/features/mod.rs` | `SketchText`、`Sketch.text` |
+| Rust | `plugin/sw2sc-core/src/features/sketch.rs` | `read_text` 及其 helper |
+| Rust | `plugin/sw2sc-core/src/design.rs` | `text_link` |
+
+SW 记录布局（实测 推片二 草图19）：
+
+- `moDimText_c`：`FF FE FF <len>` + UTF-16，值 `<r180>1B</r>` → 文本 `1B`、角度 180°。
+- 其后紧跟两个 double：文字锚点 `(4.9198, 6.4448) mm`。
+- `utCharFormat_c`：同样字符串格式，值 `仿宋`；其后紧跟一个 double：**cap height = 0.5 mm**。
+- `sgTextHandle` 后面还有 244 个缓存轮廓点（仅显示缓存，未使用）。
+
+写出的 link（SolidCraft 自己保存的格式，已实测）：
+
+```json
+{"id":"j1","kind":"text","source":{"type":"text","text":"1B","font":"仿宋",
+ "height":0.5,"at":[4.9198,6.4448],"angle":3.14159265359,"style":{"align":"center"}}}
 ```
 
-关键文件：
+要点：
 
-| 文件 | 作用 |
+- `angle` 是**弧度**，不是度。
+- `height` 是 cap height（mm）；`font` 可给字体名或 `.ttf` 路径。
+- 旋转文字加 `style.align = "center"`（SW 的 `<r180>` 文字包围盒大致以锚点居中）。
+- 只写 link、不写字形曲线时，SolidCraft 求值会按字体重生成（已实测：剥掉曲线后文字拉伸体积不变）。
+- **但**：如果引用该草图的拉伸把 `profiles` 钉死到具体曲线 id，剥掉曲线会报 `unknown complete source profile`。文字草图必须走 `profiles: all`（本仓库对无曲线草图就是这样）。
+- 真实实体上的切除实测：带 link 会切、去掉 link 不切；**特征必须写在零件所在 component 里**，否则切除看不到实体（0 效果）。
+
+### 2.2 非世界轴线性阵列（Python + Rust）
+
+- `sw2sc/features.py`：`PatternFeature.pattern_dirs`；`sketch_line_directions`；`_pattern_directions`（用 `_edge_refs` 读 `moLineRef_w` / `moEdgeRef_c` 引用的边，取边两侧面所属特征草图的所有直线方向，双向、去重）。
+- `sw2sc/verify.py`：线性阵列的 `axes` 先用 `pattern_dirs`，再退回 6 个世界轴；`path`（曲线驱动阵列）仍然优先。
+- Rust：`features/mod.rs::sketch_line_directions`、`features/read.rs::pattern_directions`、`search.rs` 同样的候选顺序。
+
+G9KC测试座实测：
+
+```text
+阵列(线性)1 dirs [[1, 0, 0], [0, 0, -1]]
+阵列(线性)2 dirs [[1, 0, 0], [0, 0, -1]]
+阵列(线性)3 dirs [[1, 0, 0], [0, 0, -1]]
+```
+
+**未做**：阵列的 seed 特征。记录里的 `moExtObject_c` 有一组面引用（G9KC 指向 `凸台-拉伸1` 的 1/4/2/1/3 面），目前没有用它，`what` 仍用“最后一个实体特征 / 最后一个凸台之后 / 从最后一个凸台起”三种启发式。
+
+### 2.3 中文默认名与 new_body
+
+- `sw2sc/features.py` 与 Rust `read.rs`：`Boss|Бобышка|凸台`、`Cut|Вырез|Enl|切除` 设置 `alt_kind`。
+- `verify.py` / `search.rs`：`alt_kind == "boss"` 时操作试 `join` 和 `new_body`。
+
+G9KC `凸台-拉伸2`（记录类是切除类、名字是凸台、SolidWorks 里“合并结果”未勾选）：
+
+| 操作 | 体积 |
 |---|---|
-| `sw2sc/solidcraft.py` | 主转换；配置表、逐实例显隐、拆分组件、链接子装配 |
-| `sw2sc/verify.py` | 重建搜索、前缀剪枝、候选验证 |
-| `sw2sc/features.py` | 特征/草图/配置读取 |
-| `sw2sc/geometry.py` | 按配置选实体，Parasolid -> STEP |
-| `sw2sc/vault.py` | 整目录导入、链接设计 |
-| `sw2sc/gui.py` | GUI 服务/页面 |
-| `tests/test_converter.py` | 主回归；含配置、链接、GUI 测试 |
-| `tests/test_parallel_checks.py` | 并行 triage 测试 |
+| 默认（cut） | 21968.24 |
+| join | 45465.13 |
+| **new_body** | **51597.87** |
 
-### 2.2 Rust 插件
+两实体 `28100.98 + 23540.69 = 51641.67`，与文件状态 28 完全一致。
 
-```text
-SolidCraft plugin
-  -> plugin/sw2sc-core/src/convert.rs
-  -> .solidcraft JSON（import 特征 + 内嵌 STEP）
-```
+### 2.4 切除草图帧翻转
 
-关键文件：
+- `sw2sc/features.py`：`Sketch.flip_frame`。
+- `sw2sc/design.py`：翻转时 `x_dir`、`y_dir` 同时取反（保持右手系），并把所有点 u 取反（镜像回原位）；等价于“面平面的 y 方向读反”。
+- `sw2sc/verify.py`：首个之后的 cut 增加 `flipframe:<草图>` 候选。
+- Rust：`Sketch.flip_frame`、`design.rs` 同样处理、`search.rs` 的 `frames` 维度。
 
-| 文件 | 作用 |
+注意：**只翻 `y_dir`（左手系）实测不行**——SolidCraft 只切了 1 mm；必须“转半圈 + u 镜像”的右手系写法。
+
+---
+
+## 3. 当前卡点（G9KC测试座）
+
+按 `凸台-拉伸2 = new_body`、`切除-拉伸1` 翻转帧：
+
+| 状态 | 体积 |
 |---|---|
-| `plugin/sw2sc-core/src/convert.rs` | 零件/装配转换、配置表、实例配置/显隐 |
-| `plugin/sw2sc-core/src/search.rs` | 重建搜索、前缀剪枝 |
-| `plugin/sw2sc-core/src/step.rs` | 按配置读实体、STEP 转换 |
-| `plugin/sw2sc-core/src/features/read.rs` | 按配置读特征流 |
-| `plugin/build.ps1` | 编译 wasm + 打包 `sw2sc.zip` |
-| `plugin/sw2sc-core/examples/convert_asm.rs` | 装配转换示例 |
+| 文件状态 28（凸台-拉伸2 后） | 51641.67 |
+| 切除-拉伸1 后（我们） | 50872.59 |
+| 切除-拉伸1 后（文件状态 29） | 51077.73 |
 
-### 2.3 配置与显隐（只来自文件内部）
+- 切除轮廓面积实测 **43.38 mm²**，43.38 × 13 = **563.94**，与文件该步切除量一致。
+- 翻转后实际切除 **569.08**（多了 5.14），总体积差 **205 mm³（0.4%）**，仍大于 `REL = 1e-3`。
+- 剩余偏差不在轮廓，而在**两个实体的重叠/摆放**：基体 `z 0…11`，凸台 `y 11…21, z -19…19`，两者在 `y 11…20, z 0…11` 交叠。
+- **倒角1 仍是 0 候选**：它引用 `('end',117,1) + ('side',117,6)/(side,117,4)`（117 = 切除-拉伸1），但重建体里没有 `F7:*` 面（切除没切到基体并生成面，或面被并入已有面），所以现有的面/边求解无解。引用本身已正确读出。
 
-- `swXmlContents/COMPINSTANCETREE` 中每个 `swReference` 的 `swConfigurationName` 给出该实例引用的子件配置；Python/Rust 都用它与同名配置回退选择该子件的保存实体，链接子装配也用它选子件实体。
-- `swHidden` / `swSuppressed` 是文件保存的单状态：Python/Rust 都据此写全局 `visibility.hidden_occurrences`，并让链接子装配的 STEP 排除这些实例。
-- 没有 sidecar 文件、没有 sidecar 生成器；两条路径都不再读取 `<assembly>.SLDASM.configs.json`。
-- **尚未解码 `ThirdPtyStore/VisualStates`**：真实装配里有该流（machine.SLDASM 13 KB、风扇 22 KB、继电器 46 KB），但它只给出 display state 名和一组对象记录，文件内没有可验证的“配置 × 实例”显隐映射。当前不能声称逐配置显隐精确。
-
-### 2.4 R2 POC
-
-新增：
-
-- `tools/ckpart_to_solidcraft.py`：`ck-part -> SolidCraft` 最小适配器。
-- `r2-poc-report.md`：POC 结果。
-- cadkit 外部仓库临时示例：`D:/CT/cadkit-kernel/crates/ck-swedit/examples/history.rs`（生成 `ck-part`）。
-
-已验证样本：`sw2022_cube_hole_5mm.sldprt`
-
-- cadkit：`prefix=0`、`exact=true`、`close=true`、5 个特征。
-- SolidCraft：`1 body`、体积 `803.650459150638 mm³`、0 个时间线错误。
-- 与 STEP import 路径体积完全一致。
-
-POC 支持：sketch（点/线/圆/部分约束）、extrude（add/cut、blind/through）、offset plane、自动闭合轮廓环。  
-**未接入主转换路径**，只是独立工具。
+整树重建搜索很慢：`verify` 对每个候选起一次 `solidcraft-cli`，G9KC 用 120 s 预算没跑出匹配；Rust `TIME_BUDGET = 300 s`，Python 可用 `SW2SC_TIME_BUDGET` 调。
 
 ---
 
-## 3. 当前已验证的行为
-
-### 装配配置/显隐
-
-- 当前实现只使用文件内部实例配置与保存状态：Python/Rust 对同一装配给出相同配置列名、列名对应的子件实体和全局 hidden 路径。
-- 以下五配置显隐基线来自旧的 COM + sidecar 流程，**移除 sidecar 后不再保证**：外壳在 `默认/4102E/铆动簧` 隐藏、`4102E双脚/铆触点` 显示；PIN 在 `4102E` 全显示、`4102E双脚` 隐藏 `PIN:2`、`默认/铆动簧/铆触点` 隐藏 `PIN:3`；`NO静簧组件` 在 `4102E/4102E双脚/铆动簧` 隐藏；`4102EA NO静簧` 在 `默认/铆动簧/铆触点` 隐藏；内核实体数 `14/15/16/10/14`。
-- 这些数字仅作为未来 `VisualStates` 解码的回归目标，不是当前输出。
-
-### 缺失配置实体
-
-`4102A-铆触点装配` 在 SolidWorks 文件里没有保存实体；当前回退到 `4102A-铆触点图纸`。  
-如果找不到 `图纸` twin，再回退到第一个实体。
-
-### 测试/构建
+## 4. 常用命令（PWSH7）
 
 ```powershell
-cd d:/CT/sw2sc-asm
-python -m unittest discover -s tests
-# 208 tests, OK (skipped=43)
+cd 'e:\CT\sw2sc'
+python -m unittest tests.test_features
 
-cd plugin
-cargo test --release -p sw2sc-core
-powershell -NoProfile -File build.ps1
+$env:PATH = "$env:USERPROFILE\.cargo\bin;" + $env:PATH
+cd 'e:\CT\sw2sc\plugin'
+cargo test -p sw2sc-core --lib
+pwsh -NoProfile -File build.ps1
 & 'D:\Program Files\SolidCraft\solidcraft-cli.exe' plugin check sw2sc.zip
-# 0 error, 1 warning (1024 MiB)
 ```
 
-GUI 测试使用 `ProxyHandler({})` 绕过 Windows 机器级代理；不要再改回直接 `urlopen`。  
-`part_runner` 对控制台编码做了替换，避免 GBK 下的 `ϵ` 崩溃。
+注意：
 
----
-
-## 4. 关键设计决策
-
-1. **不把 cadkit kernel 链进插件**  
-   cadkit 0.1.0、非 Send、`panic=abort`、体积/内存大；插件已申请 1024 MiB。  
-   R2 应走独立 Rust CLI/服务，不要直接嵌 WASM。
-
-2. **没有 STEP 的 fallback 不成立**  
-   SolidCraft 设计格式只接受 import STEP，不接受原始 B-rep。  
-   cadkit 的 `importBody` 是 sldprt blob，SolidCraft 不认。  
-   所以“完全不用 STEP”只能覆盖完整原生特征；fallback 必须 STEP 或接受几何缺失。
-
-3. **不读外部配置映射**  
-   插件运行时不读 SolidWorks，也不读 `.configs.json`；子件配置与显隐只来自装配自身的实例树。  
-   没有逐配置显隐数据时不要声称精确。
-
-4. **不再按 sidecar 拆分显隐实例**  
-   SolidCraft 配置表按 feature suppress，不按 occurrence。  
-   只有从文件自身解出逐配置显隐后，才需要把 `PIN:2`/`PIN:3` 这类实例拆成独立 component/import feature 并写 suppress 列。
-
-5. **前缀剪枝是保守的**  
-   `verify._prefix_state` / Rust `prefix_state` 只在“明确没有候选改变实体”时标记死前缀；不要为了速度把下游递归失败也标死。
-
----
-
-## 5. 已知限制/坑
-
-- **没有逐配置 hidden 解码**：`ThirdPtyStore/VisualStates` 已定位到真实装配中，但 display state 记录尚未解成“配置 × 实例”。`visibility` 只能来自文件内单状态，不能声称逐配置精确。
-- **R2 覆盖率**：cadkit 真实语料 91 件中 exact 32、fallback 58；31 件只保住前缀。  
-  不能承诺所有 SLDPRT 完整可编辑。
-- **没有 SLDPRT writer**：只能导出 STEP，不能回写 `.sldprt`。
-- **多配置**：cadkit 只读保存配置；SolidCraft 配置表需要另外处理。
-- **插件内存**：1024 MiB 警告是预期；手动安装需提高 Max plugin memory。
-- **私有夹具**：`%USERPROFILE%\.sw2sc-private` 不存在时只跑内置测试，43 skipped 是当前基线。
-- **SolidWorks COM**：仓库中已删除；不要重新引入 `sw_pin_vis.cs` / `config_visibility.py`。
-- **cadkit 外部示例**：`D:/CT/cadkit-kernel/crates/ck-swedit/examples/history.rs` 是 POC 临时文件，不在本仓库；如果不想污染 cadkit，可删除或移到独立工具仓库。
-- **R2 适配器当前只支持 POC 子集**：不要直接用于生产。
-
----
-
-## 6. 未提交文件
-
-当前 `git status` 只有以下 untracked：
-
-```text
-?? HANDOFF.md
-?? editable-sldprt-cadkit-assessment.md
-?? pure-rust-solidcraft-assessment.md
-?? r2-poc-report.md
-?? tools/ckpart_to_solidcraft.py
-```
-
-这些是交接/评估/POC 产物，尚未提交、未推送。交接前建议：
-
-```powershell
-git add HANDOFF.md editable-sldprt-cadkit-assessment.md pure-rust-solidcraft-assessment.md r2-poc-report.md tools/ckpart_to_solidcraft.py
-git commit -m "Add handoff and R2 POC assessment"
-```
-
----
-
-## 7. 建议的下一步优先级
-
-### P0：先把离线显隐做完整
-
-- 解码 `ThirdPtyStore/VisualStates`，不再用任何外部 sidecar；
-- 目标：没有 SolidWorks 也能为新装配生成 `visibility`；
-- 用当前已知的五配置基线做回归（外壳/PIN/NO/NC/4102EA）。
-
-### P1：R2 适配器扩面
-
-- fillet/chamfer 面边引用；
-- 更多约束（相切、同心、距离、角度）；
-- hole/shell/draft/pattern/mirror；
-- `importBody` 余量 -> STEP 或明确提示；
-- 10-20 个真实零件覆盖率统计。
-
-### P2：R2 迁到 Rust
-
-- 独立 Rust CLI 调 `ck-sldprt`/`ck-swedit`；
-- 输出 `.solidcraft` 原生特征；
-- 不要直接链进插件，先做独立进程/服务。
-
-### P3：纯 Rust R1（可选）
-
-- 如果只要“不生成 `.step` 文件”，R1 就够：Rust 读 SLDPRT/装配，STEP 文本内嵌 `.solidcraft`；
-- 不要为此重写 GUI/vault/survey。
-
----
-
-## 8. 常用命令
-
-```powershell
-# Python 测试
-cd d:/CT/sw2sc-asm
-python -m unittest discover -s tests
-
-# Rust 核心测试
-cd plugin
-cargo test --release -p sw2sc-core
-
-# 编译插件
-cd plugin
-powershell -NoProfile -File build.ps1
-& 'D:\Program Files\SolidCraft\solidcraft-cli.exe' plugin check sw2sc.zip
-
-# vault 链接/几何检查
-cd d:/CT/sw2sc-asm
-python plugin/tools/check_vault_links.py "plugin/package/sw2sc/tests" --cli "D:\Program Files\SolidCraft\solidcraft-cli.exe" --compare
-
-# R2 POC
-cd D:/CT/cadkit-kernel
-cargo run --profile fast -p ck-swedit --example history -- `
-  crates/ck-sldprt/tests/fixtures/sw2022_cube_hole_5mm.sldprt `
-  "$env:TEMP\cube_hole.ckpart"
-
-cd d:/CT/sw2sc-asm
-python tools/ckpart_to_solidcraft.py `
-  'D:\CT\cadkit-kernel\crates\ck-sldprt\tests\fixtures\sw2022_cube_hole_5mm.sldprt' `
-  "$env:TEMP\cube_hole.ckpart" "$env:TEMP\cube_native.solidcraft"
-
-& 'D:\Program Files\SolidCraft\solidcraft-cli.exe' eval "$env:TEMP\cube_native.solidcraft"
-```
-
-推送（本机环境）：
+- `cargo` 不在默认 PATH，要加 `%USERPROFILE%\.cargo\bin`。
+- SolidCraft CLI 在本机 `D:\Program Files\SolidCraft\`；插件示例 `CliEvaluator::find()` 只找 `C:\Program Files\...`，跑示例要先设 `SOLIDCRAFT_CLI`。
+- Python 转换：`$env:SW2SC_TIME_BUDGET='120'` 控制重建搜索预算。
+- 推送（本机代理）：
 
 ```powershell
 git -c http.sslVerify=false -c http.proxy=http://127.0.0.1:26561 push
 ```
 
-这是本机代理的临时命令，不要把 `sslVerify`/proxy 写进 git config。
+---
+
+## 5. 建议的下一步
+
+1. **G9KC 两实体几何**：先对齐 `切除-拉伸1` 的 0.4% 差，看是凸台-拉伸2 的位置/高度，还是基体与凸台的交叠解释不对。
+2. **倒角1**：等 `F7:*` 面在重建体里出现后重跑 `fillets.candidates`；若仍 0，考虑用 refs 的**平面**做几何匹配（面名对不上时按平面找边），但不要恢复“从答案反推”的 solid-evidence 路径（代码注释明确禁用）。
+3. **阵列 seed**：解 `moExtObject_c` 的面引用，替换 `whats` 启发式。
+4. **整树搜索性能**：G9KC/推片二都要几分钟以上；先做候选剪枝或缓存，再谈“重建通过”。
+5. Python 与 Rust 的改动本轮已同步；后续先改 Python 再镜像 Rust。
 
 ---
 
-## 9. 交接检查清单
+## 6. 本轮提交
 
-- [ ] 分支/提交：`feature/asm-import` @ `4a611a6`
-- [ ] 工作区：5 个 untracked 文件，按需提交
-- [ ] 插件：`plugin/sw2sc.zip` 已编译，0 error / 1 memory warning
-- [ ] 测试：208 pass / 40 skipped
-- [ ] 不引入 SolidWorks COM
-- [x] sidecar 已完全移除，显隐只来自文件内部状态（非逐配置）
-- [ ] R2 只作为 POC，不要承诺完整可编辑
-- [ ] cadkit 外部示例是否保留，先确认
+```text
+79b95ed Try the other turn of a cut's sketch frame
+0379655 Read sketch text and slanted linear patterns, and Chinese boss names
+```
 
----
-
-## 10. 一句话交接
-
-**主转换路径已经可用且不依赖 SolidWorks COM 或 sidecar；子件配置来自文件内部实例，显隐仍是保存的单状态。R2 已证明 cadkit 特征历史能驱动 SolidCraft 原生特征，但覆盖率/适配器还不足以产品化。**
+工作区干净，已推送 `feature/asm-import`。
