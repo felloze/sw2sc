@@ -8,7 +8,7 @@ use indexmap::IndexMap;
 use regex::bytes::Regex;
 
 use super::planes::{finditer, utf16};
-use super::{f64_at, find_in, u16_at, u32_at, Dim, Handle, Relation, Sketch, TOL};
+use super::{f64_at, find_in, u16_at, u32_at, Dim, Handle, Relation, Sketch, SketchText, TOL};
 
 /// Class tag (`0x8000 | number`) -> class name.
 pub type Tags = HashMap<u32, String>;
@@ -377,8 +377,12 @@ fn read_sketch_once(
     tangent_centres(sk);
     alternative_centres(sk);
     if tags.values().any(|v| v == "sgTextHandle") && find_in(b, b"sgTextHandle", s, e).is_some() {
-        // the words, size and place are stored, not the letters' outlines (see the Python)
-        sk.problems.push("sketch text: SolidWorks keeps the words, size and place but not the letters' shapes, so SolidCraft's own lettering can't be matched to the solid exactly".into());
+        // the words and their style are stored, not the letters' outlines: the design keeps a
+        // text link and SolidCraft draws the letters from the same font
+        sk.text = read_text(b, sk, s, e);
+        if sk.text.is_none() {
+            sk.problems.push("sketch text: the words or their font could not be read".into());
+        }
     }
     read_dimensions(b, &tags, base, sk, s, e);
     dimensioned_circles(sk);
@@ -2967,4 +2971,81 @@ mod attachment_tests {
         recover_attachment_lines(&b, &mut sk, 0, b.len());
         assert_eq!(sk.lines, [(1, 2)]);
     }
+}
+
+
+// --- sketch text -------------------------------------------------------------------------------
+
+/// SolidWorks' string at `at`: `FF FE FF <len>` and len UTF-16 code units.
+fn string_at(b: &[u8], at: usize) -> Option<(String, usize)> {
+    if at + 4 > b.len() || &b[at..at + 3] != b"\xff\xfe\xff" {
+        return None;
+    }
+    let n = b[at + 3] as usize;
+    let end = at + 4 + 2 * n;
+    if end > b.len() {
+        return None;
+    }
+    Some((utf16(&b[at + 4..end]), end))
+}
+
+/// The string a record member holds: the member's ASCII name, then `FF FE FF <len>` + UTF-16.
+fn named_string(b: &[u8], name: &[u8], s: usize, e: usize) -> Option<(String, usize)> {
+    string_at(b, find_in(b, name, s, e)? + name.len())
+}
+
+/// `n` doubles at `at`, trying the offsets a record may pad to: the first run whose values all
+/// lie in [lo, hi] and are not all zero.
+fn doubles_at(b: &[u8], at: usize, lo: f64, hi: f64, n: usize) -> Option<Vec<f64>> {
+    for pad in [0usize, 2, 4, 6] {
+        let o = at + pad;
+        if o + 8 * n > b.len() {
+            break;
+        }
+        let vals: Vec<f64> = (0..n).map(|k| f64_at(b, o + 8 * k)).collect();
+        if vals.iter().all(|v| *v >= lo && *v <= hi) && vals.iter().any(|v| *v != 0.0) {
+            return Some(vals);
+        }
+    }
+    None
+}
+
+/// The words with SolidWorks' `<...>` tags removed, and the rotation a `<rNNN>` tag gives.
+fn words_and_angle(raw: &str) -> (String, f64) {
+    let mut text = String::new();
+    let mut angle = 0.0f64;
+    let mut rest = raw;
+    while let Some(i) = rest.find('<') {
+        text.push_str(&rest[..i]);
+        let Some(j) = rest[i..].find('>') else { break };
+        if let Some(num) = rest[i + 1..i + j].strip_prefix('r') {
+            if let Ok(v) = num.parse::<f64>() {
+                angle = v;
+            }
+        }
+        rest = &rest[i + j + 1..];
+    }
+    text.push_str(rest);
+    (text.trim().to_string(), angle)
+}
+
+/// The sketch's text: its words and rotation tag (`moDimText_c`), the anchor after them, the
+/// font and the capital height (`utCharFormat_c`). The letters are the font's; the sketch stores
+/// only a display outline of them.
+fn read_text(b: &[u8], sk: &Sketch, s: usize, e: usize) -> Option<SketchText> {
+    let (raw, end) = named_string(b, b"moDimText_c", s, e)?;
+    let (font, fend) = named_string(b, b"utCharFormat_c", s, e)?;
+    if raw.is_empty() || font.is_empty() {
+        return None;
+    }
+    let (text, angle) = words_and_angle(&raw);
+    if text.is_empty() {
+        return None;
+    }
+    let height = doubles_at(b, fend, 1e-6, 0.1, 1)?[0];
+    let at = match doubles_at(b, end, -1.0, 1.0, 2) {
+        Some(v) => (v[0], v[1]),
+        None => *sk.points.values().next()?, // the anchor is also the sketch's own point
+    };
+    Some(SketchText { text, font, height, at, angle })
 }

@@ -143,6 +143,44 @@ pub fn straight_pattern_directions(sk: &Sketch, choice: usize) -> Vec<V3> {
     vec![direction, direction.map(|v| -v)]
 }
 
+/// Every straight line of a sketch as a model-space direction, both ways.
+pub fn sketch_line_directions(sk: &Sketch, choice: usize) -> Vec<[f64; 3]> {
+    if sk.lines.is_empty() || sk.planes.is_empty() {
+        return Vec::new();
+    }
+    let frame = sk.planes[choice.min(sk.planes.len() - 1)].0.0;
+    let mut out = Vec::new();
+    for &(a, c) in &sk.lines {
+        let (Some(&p), Some(&q)) = (sk.points.get(&a), sk.points.get(&c)) else { continue };
+        let (du, dv) = (q.0 - p.0, q.1 - p.1);
+        let length = du.hypot(dv);
+        if length < 1e-12 {
+            continue;
+        }
+        let (du, dv) = (du / length, dv / length);
+        let d = [du * frame[0][0] + dv * frame[1][0], du * frame[0][1] + dv * frame[1][1], du * frame[0][2] + dv * frame[1][2]];
+        out.push(d);
+        out.push(d.map(|v| -v));
+    }
+    out
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+/// A sketch text (`sgTextHandle`): SolidWorks keeps the words, their font, height and anchor;
+/// the letters are drawn from the font, and only a display outline is cached in the sketch.
+pub struct SketchText {
+    /// The words, SolidWorks' `<...>` formatting tags removed.
+    pub text: String,
+    /// The font name as stored ("仿宋").
+    pub font: String,
+    /// Capital height, metres.
+    pub height: f64,
+    /// The text's anchor, metres, in the sketch's own frame.
+    pub at: (f64, f64),
+    /// Degrees, from the `<rNNN>` tag (0 when none).
+    pub angle: f64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Sketch {
     pub name: String,
@@ -205,6 +243,8 @@ pub struct Sketch {
     pub used: bool,
     /// Which candidate plane the design uses.
     pub choice: usize,
+    /// The sketch's text, when it has one.
+    pub text: Option<SketchText>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -333,6 +373,8 @@ pub struct Feature {
     pub rib: Option<([f64; 3], [f64; 3], [f64; 3], Vec<[f64; 2]>)>,
     /// A sweep's path sketch (its profile sketch is `profile`).
     pub path: Option<String>,
+    /// A linear pattern's directions from the edges it names (model space).
+    pub pattern_dirs: Vec<[f64; 3]>,
     /// A scale's factors (x, y, z).
     pub scale: Option<[f64; 3]>,
     /// A body move's translation (mm).

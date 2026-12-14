@@ -79,6 +79,46 @@ def straight_pattern_directions(sk: Sketch, choice=0) -> list:
     return [direction, [-v for v in direction]]
 
 
+def sketch_line_directions(sk: Sketch, choice=0) -> list:
+    """Every straight line of a sketch as a model-space direction, both ways."""
+    if not sk.lines or not sk.planes:
+        return []
+    x, y, _n = sk.planes[min(choice, len(sk.planes) - 1)][0]
+    out = []
+    for a, c in sk.lines:
+        if a not in sk.points or c not in sk.points:
+            continue
+        p, q = sk.points[a], sk.points[c]
+        du, dv = q[0] - p[0], q[1] - p[1]
+        length = math.hypot(du, dv)
+        if length < 1e-12:
+            continue
+        d = [du / length * x[i] + dv / length * y[i] for i in range(3)]
+        out.extend((d, [-v for v in d]))
+    return out
+
+
+def _pattern_directions(b: bytes, recs: list, k: int | None, end: int, fids: set, own: int,
+                        feats: list) -> list:
+    """A linear pattern's directions, from the edges its record names: a direction runs along the
+    edge between the two faces the refs give, so it is the direction of the sketch line that made
+    the side face. Empty when the refs name no face of a sketch."""
+    dirs: list = []
+    for group in _edge_refs(b, recs, k, end, fids, own):
+        for ref in group[:2]:
+            if ref[0] != "side":
+                continue
+            feat = next((x for x in feats if x.fid == ref[1] and x.profile), None)
+            sk = next((x.sketch for x in feats if feat and x.name == feat.profile), None)
+            if sk is None:
+                continue
+            for d in sketch_line_directions(sk):
+                if not any(all(abs(d[i] - e[i]) < 1e-9 for i in range(3)) or
+                           all(abs(d[i] + e[i]) < 1e-9 for i in range(3)) for e in dirs):
+                    dirs.append(d)
+    return dirs
+
+
 def _fixed_pattern_dims(dims: dict) -> dict:
     """A linear pattern's FIX_n pair: spacing first, then instance count."""
     if len(dims) != 2:
@@ -145,6 +185,17 @@ TOL = 1e-9  # metres
 
 
 @dataclass
+class SketchText:
+    """A sketch text (`sgTextHandle`): SolidWorks keeps the words, their font, height and anchor;
+    the letters are drawn from the font, and only a display outline is cached in the sketch."""
+    text: str            # the words, with SolidWorks' <...> formatting tags removed
+    font: str            # the font name as stored ("仿宋")
+    height: float        # capital height, metres
+    at: tuple            # the text's anchor, metres, in the sketch's own frame
+    angle: float         # degrees, from the <rNNN> tag (0 when none)
+
+
+@dataclass
 class Sketch:
     name: str
     offset: int
@@ -180,6 +231,7 @@ class Sketch:
     offsets: list = field(default_factory=list)       # offset loops: {loop, sources, param, value} (SolidCraft ids)
     used: bool = False                                # a later feature has taken its plane reference
     choice: int = 0                                   # which candidate plane the design uses
+    text: "SketchText | None" = None                  # the sketch's text, when it has one
 
     def add_plane(self, plane, how: str, first: bool = False) -> None:
         if isinstance(plane, list):   # candidates (a face whose axes aren't stored)
@@ -231,6 +283,7 @@ class Feature:
     mirror_planes: list = field(default_factory=list)  # planes its record names: frames
     thread: dict = field(default_factory=dict)  # a thread's diameter, pitch, length (mm)
     pattern: dict = field(default_factory=dict)  # a pattern's kind, counts, spacings (mm) or angle (deg)
+    pattern_dirs: list = field(default_factory=list)  # a linear pattern's directions from the edges it names (model space)
     rib: dict = field(default_factory=dict)  # a rib's mid plane (origin, x, y; mm) and free-edge chain (2D points, mm)
     thin_mm: float | None = None  # a thin extrude's wall thickness
     dome_mm: float | None = None  # a dome's height
@@ -400,9 +453,9 @@ def read(sw, config_index: int = 0) -> list[Feature] | None:
             f.mid_plane = f.end_type == 6
             # where the stream's numbering drifts, a boss can read as a cut: a default name that
             # says the other kind is tried too (names can be changed, so it doesn't decide)
-            if f.kind == "cut" and re.match(r"(Boss|Бобышка)", nm):
+            if f.kind == "cut" and re.match(r"(Boss|Бобышка|凸台)", nm):
                 f.alt_kind = "boss"
-            elif f.kind == "boss" and re.match(r"(Cut|Вырез|Enl)", nm):
+            elif f.kind == "boss" and re.match(r"(Cut|Вырез|Enl|切除)", nm):
                 f.alt_kind = "cut"
 
             dep = _depth(b, recs, k, end)
@@ -610,6 +663,10 @@ def read(sw, config_index: int = 0) -> list[Feature] | None:
             if kind == "curve":
                 f.path = _straight_pattern_path(b, r.offset, end, out)
                 f.pattern["kind"] = "linear"
+            if kind in ("linear", "curve"):
+                # the pattern's own direction edges (moLineRef_w / moEdgeRef_c): the sketch lines
+                # of the faces they name, so a pattern along a slanted edge is tried too
+                f.pattern_dirs = _pattern_directions(b, recs, k, end, fids, _fid(b, r), out)
             if kind == "curve" and (not f.pattern["count1"] or not f.pattern["spacing1"] or not f.path):
                 f.kind, f.reason = "tbd", "curve pattern's straight path, count or spacing not read"
             elif not f.pattern["count1"] or (kind == "circular" and not angle) or (kind == "linear" and not f.pattern["spacing1"]):

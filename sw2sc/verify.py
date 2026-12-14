@@ -983,7 +983,11 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             seen = []
             first = not any(x.kind in ("boss", "cut", "revolve", "revcut", "sweep") for x in order[:i]) and \
                 not any(x.kind == "import" for x in feats[:feats.index(f)])
-            ops = [None] + ([("join" if f.alt_kind == "boss" else "cut")] if f.alt_kind and not first else [])
+            ops = [None]
+            if f.alt_kind and not first:
+                # a boss read as a cut may merge into the body or make one of its own
+                # (SolidWorks' "merge result" unchecked), so both are tried
+                ops += ["join", "new_body"] if f.alt_kind == "boss" else ["cut"]
             if getattr(f, "from_face", False):
                 # its sketch has no curves of its own (model edges it selects): an extrude of a face
                 # of the body so far, each flat one tried, both ways
@@ -1259,6 +1263,10 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             pats = []
             if pt["kind"] == "linear":
                 axes = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
+                if getattr(f, "pattern_dirs", None):
+                    # the directions its own edges name first, a slanted pattern among them
+                    axes = [tuple(d) for d in f.pattern_dirs] + axes
+                    axes = list(dict.fromkeys(axes))
                 if f.path:
                     path = next((x.sketch for x in feats if x.name == f.path), None)
                     axes = features.straight_pattern_directions(path, planes.get(f.path, 0)) if path else []

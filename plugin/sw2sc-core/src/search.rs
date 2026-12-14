@@ -833,7 +833,13 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
             let mut ops: Vec<Option<&str>> = vec![None];
             if let Some(alt) = f.alt_kind.as_deref() {
                 if !first {
-                    ops.push(Some(if alt == "boss" { "join" } else { "cut" }));
+                    // a boss read as a cut may merge into the body or make one of its own
+                    // (SolidWorks' "merge result" unchecked), so both are tried
+                    if alt == "boss" {
+                        ops.extend([Some("join"), Some("new_body")]);
+                    } else {
+                        ops.push(Some("cut"));
+                    }
                 }
             }
             if f.from_face {
@@ -1243,7 +1249,16 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                         crate::features::straight_pattern_directions(sk, choice)
                     }).unwrap_or_default()
                 } else {
-                    vec![[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]]
+                    // the pattern's own edges first (a slanted pattern among them), then the axes
+                    let mut axes = f.pattern_dirs.clone();
+                    axes.extend([[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]]);
+                    let mut seen: Vec<[f64; 3]> = Vec::new();
+                    for a in axes {
+                        if !seen.contains(&a) {
+                            seen.push(a);
+                        }
+                    }
+                    seen
                 };
                 let int_repr = |x: f64| format!("{}", x.trunc() as i64);
                 for a in axes.iter().copied() {

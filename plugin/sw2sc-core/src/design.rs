@@ -12,7 +12,7 @@ use indexmap::IndexMap;
 use serde_json::{json, Map, Value};
 
 use crate::features::sketch::{select_sketch_loops, with_centres};
-use crate::features::{Feature, Handle, Sketch};
+use crate::features::{Feature, Handle, Sketch, SketchText};
 use crate::pyfmt::{g, repr, round};
 
 pub type Choices = HashMap<String, Value>;
@@ -103,9 +103,29 @@ pub fn sketch_feature(sk: &mut Sketch, fid: i64, constraints: bool) -> Value {
     let (cons, params) = if constraints { sketch_constraints(sk, &index, &mut curves) } else { (vec![], vec![]) };
     sk.params = params;
     let k = cons.len();
+    let mut body = json!({"constraints": cons, "curves": curves, "points": pts,
+                          "counters": {"a": sk.arcs.len(), "c": sk.circles.len(), "k": k, "l": sk.lines.len()}});
+    if let Some(t) = &sk.text {
+        body["links"] = json!([text_link(t)]);
+    }
     json!({"id": fid, "name": sk.name, "plane": plane, "suppressed": false, "type": "sketch",
-           "sketch": {"constraints": cons, "curves": curves, "points": pts,
-                      "counters": {"a": sk.arcs.len(), "c": sk.circles.len(), "k": k, "l": sk.lines.len()}}})
+           "sketch": body})
+}
+
+/// A SolidCraft text link for a sketch text: the words, font, capital height and anchor.
+/// SolidCraft lays the letters out from the font (the design keeps no glyph curves), the way
+/// SolidWorks draws them from the same font. `<rNNN>` is the text's rotation, stored in radians;
+/// a rotated text is centred on its anchor, as SolidWorks' own display outline is.
+fn text_link(t: &SketchText) -> Value {
+    let mm = |v: f64| (v * 1e12).round() / 1e9;
+    let mut source = json!({"type": "text", "text": t.text, "font": t.font,
+                            "height": mm(t.height),
+                            "at": [mm(t.at.0), mm(t.at.1)],
+                            "angle": (t.angle.to_radians() * 1e12).round() / 1e12});
+    if t.angle != 0.0 {
+        source["style"] = json!({"align": "center"});
+    }
+    json!({"id": "j1", "kind": "text", "source": source})
 }
 
 fn curve_key(kind: &str, h: u32) -> (String, u16) {

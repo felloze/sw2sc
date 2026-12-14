@@ -1,4 +1,5 @@
 import math
+import math
 import os
 import unittest
 
@@ -503,6 +504,33 @@ class SavedSketchGeometryTests(unittest.TestCase):
         chamfer5 = next(f for f in fs if f.name == "倒角5")
         self.assertAlmostEqual(chamfer5.radius_mm, 0.2, places=6)
         self.assertAlmostEqual(chamfer5.chamfer_mm2, 0.4, places=6)
+
+    def test_sketch_text_keeps_its_words_font_height_and_anchor(self):
+        from sw2sc.swfile import SwFile
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                            "plugin", "package", "sw2sc", "tests", "推片二.SLDPRT")
+        if not os.path.isfile(path):
+            self.skipTest("fixture not copied")
+        sk = next(f for f in features.read(SwFile(path)) if f.name == "草图19").sketch
+        self.assertEqual((sk.text.text, sk.text.font, sk.text.angle), ("1B", "仿宋", 180.0))
+        self.assertAlmostEqual(sk.text.height, 0.0005, places=9)
+        self.assertAlmostEqual(sk.text.at[0], 0.004919847943, places=9)
+        self.assertAlmostEqual(sk.text.at[1], 0.006444762493, places=9)
+        self.assertEqual(sk.problems, [])
+        link = features.sketch_feature(sk, 1)["sketch"]["links"][0]
+        self.assertEqual((link["kind"], link["source"]["text"], link["source"]["font"]), ("text", "1B", "仿宋"))
+        self.assertAlmostEqual(link["source"]["height"], 0.5, places=9)
+        self.assertAlmostEqual(link["source"]["angle"], math.pi, places=12)
+
+    def test_every_straight_line_gives_both_pattern_directions(self):
+        sk = sketch({1: (0, 0), 2: (10, 5)}, lines=[(1, 2)])
+        x, y, _n = sk.planes[0][0]
+        d = features.sketch_line_directions(sk)
+        self.assertEqual(len(d), 2)
+        want = [x[i] * 10 / math.hypot(10, 5) + y[i] * 5 / math.hypot(10, 5) for i in range(3)]
+        for got, w in zip(d, (want, [-c for c in want])):
+            for a, b in zip(got, w):
+                self.assertAlmostEqual(a, b, places=12)
 
     def test_contour_filter_preserves_positional_dimension_references(self):
         sk = sketch({9: (99, 0), 20: (0, 0), 4: (5, 0), 8: (10, 0)}, lines=[(20, 4), (4, 8)])

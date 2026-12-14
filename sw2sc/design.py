@@ -56,9 +56,26 @@ def sketch_feature(sk: Sketch, fid: int, constraints: bool = True) -> dict:
     plane = {"type": "custom", "plane": {"origin": [c * 1000 for c in t], "x_dir": list(x), "y_dir": list(y)}}
     cons, params = sketch_constraints(sk, index, curves) if constraints else ([], [])
     sk.params = params
+    body = {"constraints": cons, "curves": curves, "points": pts,
+            "counters": {"a": len(sk.arcs), "c": len(sk.circles), "k": len(cons), "l": len(sk.lines)}}
+    if sk.text is not None:
+        body["links"] = [text_link(sk.text)]
     return {"id": fid, "name": sk.name, "plane": plane, "suppressed": False, "type": "sketch",
-            "sketch": {"constraints": cons, "curves": curves, "points": pts,
-                       "counters": {"a": len(sk.arcs), "c": len(sk.circles), "k": len(cons), "l": len(sk.lines)}}}
+            "sketch": body}
+
+
+def text_link(t) -> dict:
+    """A SolidCraft text link for a sketch text: the words, font, capital height and anchor.
+    SolidCraft lays the letters out from the font (the design keeps no glyph curves), the way
+    SolidWorks draws them from the same font. `<rNNN>` is the text's rotation, stored in radians;
+    a rotated text is centred on its anchor, as SolidWorks' own display outline is."""
+    source = {"type": "text", "text": t.text, "font": t.font,
+              "height": round(t.height * 1000, 9),
+              "at": [round(t.at[0] * 1000, 9), round(t.at[1] * 1000, 9)],
+              "angle": round(math.radians(t.angle), 12)}
+    if t.angle:
+        source["style"] = {"align": "center"}
+    return {"id": "j1", "kind": "text", "source": source}
 
 
 def param_name(sketch: str, dim: str) -> str:

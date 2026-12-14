@@ -648,6 +648,33 @@ fn straight_pattern_path(b: &[u8], start: usize, end: usize, feats: &[Feature]) 
     (found.len() == 1).then(|| found.remove(0))
 }
 
+/// A linear pattern's directions, from the edges its record names: a direction runs along the
+/// edge between the two faces the refs give, so it is the direction of the sketch line that made
+/// the side face (see the Python `_pattern_directions`).
+fn pattern_directions(b: &[u8], recs: &[Record], k: Option<usize>, end: usize, fids: &HashSet<u32>,
+                      own: u32, feats: &[Feature]) -> Vec<[f64; 3]> {
+    let s0 = k.map_or(0, |i| recs[i].offset);
+    let mut dirs: Vec<[f64; 3]> = Vec::new();
+    for group in edge_refs(b, recs, k, end, fids, own, s0) {
+        for r in &group[..2] {
+            if !r.side {
+                continue;
+            }
+            let Some(feat) = feats.iter().find(|x| x.fid == r.fid && x.profile.is_some()) else { continue };
+            let Some(sk) = feat.profile.as_ref()
+                .and_then(|p| feats.iter().find(|x| &x.name == p))
+                .and_then(|x| x.sketch.as_ref()) else { continue };
+            for d in super::sketch_line_directions(sk, sk.choice) {
+                if !dirs.iter().any(|e: &[f64; 3]| (0..3).all(|i| (d[i] - e[i]).abs() < 1e-9)
+                    || (0..3).all(|i| (d[i] + e[i]).abs() < 1e-9)) {
+                    dirs.push(d);
+                }
+            }
+        }
+    }
+    dirs
+}
+
 fn first_face(b: &[u8], from: usize, end: usize, fids: &HashSet<u32>, own: u32) -> Option<FaceRef> {
     let hi = end.min(from + 2000);
     let mut i = from;
@@ -812,9 +839,9 @@ pub fn read_config(sw: &SwFile, config: usize) -> Option<Vec<Feature>> {
             f.mid_plane = f.end_type == Some(6);
             // where the numbering drifts, a boss can read as a cut: a default name that says the
             // other kind is tried too
-            if f.kind == "cut" && (nm.starts_with("Boss") || nm.starts_with("Бобышка")) {
+            if f.kind == "cut" && (nm.starts_with("Boss") || nm.starts_with("Бобышка") || nm.starts_with("凸台")) {
                 f.alt_kind = Some("boss".into());
-            } else if f.kind == "boss" && (nm.starts_with("Cut") || nm.starts_with("Вырез") || nm.starts_with("Enl")) {
+            } else if f.kind == "boss" && (nm.starts_with("Cut") || nm.starts_with("Вырез") || nm.starts_with("Enl") || nm.starts_with("切除")) {
                 f.alt_kind = Some("cut".into());
             }
             let mut dep = depth(b, &recs, k.unwrap(), end);
@@ -1036,6 +1063,11 @@ pub fn read_config(sw: &SwFile, config: usize) -> Option<Vec<Feature>> {
             if kind == "curve" {
                 f.path = straight_pattern_path(b, r.offset, end, &out);
                 f.pattern.insert("kind".into(), json!("linear"));
+            }
+            if kind == "linear" || kind == "curve" {
+                // the pattern's own direction edges: the sketch lines of the faces they name,
+                // so a pattern along a slanted edge is tried too
+                f.pattern_dirs = pattern_directions(b, &recs, k, end, &fids, fid(b, r), &out);
             }
             let zero = |x: Option<f64>| x.is_none_or(|v| v == 0.0);
             if kind == "curve" && (zero(val("D1")) || zero(val("D3")) || f.path.is_none()) {
@@ -2559,6 +2591,42 @@ mod tests {
         let chamfer5 = feats.iter().find(|f| f.name == "倒角5").unwrap();
         assert!((chamfer5.radius_mm.unwrap() - 0.2).abs() < 1e-9);
         assert!((chamfer5.chamfer_mm2.unwrap() - 0.4).abs() < 1e-9);
+    }
+
+    #[test]
+    fn sketch_text_keeps_its_words_font_height_and_anchor() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../package/sw2sc/tests/推片二.SLDPRT");
+        if !path.is_file() {
+            return;
+        }
+        let sw = SwFile::open(&path).unwrap();
+        let feats = read(&sw).unwrap();
+        let sk = feats.iter().find(|f| f.name == "草图19").unwrap().sketch.as_ref().unwrap();
+        let t = sk.text.as_ref().expect("the sketch text is read");
+        assert_eq!((t.text.as_str(), t.font.as_str(), t.angle), ("1B", "仿宋", 180.0));
+        assert!((t.height - 0.0005).abs() < 1e-12);
+        assert!((t.at.0 - 0.004919847943294572).abs() < 1e-12);
+        assert!((t.at.1 - 0.006444762493080463).abs() < 1e-12);
+        assert!(sk.problems.is_empty(), "{:?}", sk.problems);
+        let written = crate::design::sketch_feature(&mut sk.clone(), 1, true);
+        let link = &written["sketch"]["links"][0];
+        assert_eq!((link["kind"].as_str().unwrap(), link["source"]["text"].as_str().unwrap()), ("text", "1B"));
+        assert_eq!(link["source"]["font"].as_str().unwrap(), "仿宋");
+        assert!((link["source"]["height"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+        assert!((link["source"]["angle"].as_f64().unwrap() - std::f64::consts::PI).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_sketch_line_gives_both_pattern_directions() {
+        let mut sk = Sketch::new("S", 0);
+        sk.points.insert(1, (0.0, 0.0));
+        sk.points.insert(2, (0.010, 0.0));
+        sk.lines.push((1, 2));
+        sk.add_plane(&(FRONT, [0.0; 3]), "test", false);
+        let d = crate::features::sketch_line_directions(&sk, 0);
+        assert_eq!(d.len(), 2);
+        assert!((d[0][0] - 1.0).abs() < 1e-12 && d[0][1].abs() < 1e-12 && d[0][2].abs() < 1e-12);
+        assert!((d[1][0] + 1.0).abs() < 1e-12);
     }
 
     #[test]

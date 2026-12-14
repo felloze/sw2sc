@@ -10,7 +10,7 @@ import re
 import struct
 
 from . import archive
-from .features import BOSS, CUT, FILLET, HOLE, SKETCH, Sketch, TOL, _data_start, is_feature_class
+from .features import BOSS, CUT, FILLET, HOLE, SKETCH, Sketch, SketchText, TOL, _data_start, is_feature_class
 
 
 # --- sketch entities --------------------------------------------------------------------------
@@ -366,9 +366,11 @@ def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned:
     _tangent_centres(sk)
     _alternative_centres(sk)
     if any(v == "sgTextHandle" for v in tags.values()) and b.find(b"sgTextHandle", s, e) >= 0:
-        # the words, their size and place are stored (moDimText_c, utCharFormat_c), not the letters'
-        # outlines: SolidCraft would draw its own, which the rebuild check can't match exactly
-        sk.problems.append("sketch text: SolidWorks keeps the words, size and place but not the letters' shapes, so SolidCraft's own lettering can't be matched to the solid exactly")
+        # the words and their style are stored (moDimText_c, utCharFormat_c), not the letters'
+        # outlines: the design keeps a text link and SolidCraft draws the letters from the font
+        sk.text = _read_text(b, sk, s, e)
+        if sk.text is None:
+            sk.problems.append("sketch text: the words or their font could not be read")
     _read_dimensions(b, tags, sk, s, e, declared=base)
     _dimensioned_circles(sk)
     _read_relations(b, tags, sk, s, e)
@@ -2243,3 +2245,64 @@ def profile_loops(sk: Sketch, skip=frozenset()) -> list[list[str]]:
         if depth % 2 == 0:
             out.append(ids)
     return out
+
+
+# --- sketch text -------------------------------------------------------------------------------
+def _string_at(b: bytes, at: int) -> tuple[str, int]:
+    """SolidWorks' string at `at`: `FF FE FF <len>` and len UTF-16 code units. The text, and the
+    offset after it; ("", at) when no string starts there."""
+    if at < 0 or b[at:at + 3] != b"\xff\xfe\xff" or at + 4 > len(b):
+        return "", at
+    n = b[at + 3]
+    raw = b[at + 4:at + 4 + 2 * n]
+    if len(raw) != 2 * n:
+        return "", at
+    return raw.decode("utf-16le", "replace"), at + 4 + 2 * n
+
+
+def _named_string(b: bytes, name: bytes, s: int, e: int) -> tuple[str, int]:
+    """The string a record member holds: the member's ASCII name, then `FF FE FF <len>` + UTF-16.
+    ("", -1) when the member is not there."""
+    at = b.find(name, s, e)
+    if at < 0:
+        return "", -1
+    return _string_at(b, at + len(name))
+
+
+def _doubles_at(b: bytes, at: int, lo: float, hi: float, n: int = 2) -> tuple | None:
+    """`n` doubles at `at`, trying the offsets a record may pad to: the first run whose values all
+    lie in [lo, hi] and are not all zero."""
+    for pad in (0, 2, 4, 6):
+        o = at + pad
+        if o + 8 * n > len(b):
+            break
+        vals = struct.unpack_from("<" + "d" * n, b, o)
+        if all(lo <= v <= hi for v in vals) and any(v != 0.0 for v in vals):
+            return vals
+    return None
+
+
+def _read_text(b: bytes, sk: Sketch, s: int, e: int) -> "SketchText | None":
+    """The sketch's text: its words and rotation tag (`moDimText_c`), the anchor that follows them,
+    the font name and the capital height (`utCharFormat_c`). The letters are the font's; the sketch
+    stores only a display outline of them, so the design keeps a text link and SolidCraft draws
+    them from the same font."""
+    words, end = _named_string(b, b"moDimText_c", s, e)
+    font, fend = _named_string(b, b"utCharFormat_c", s, e)
+    if not words or not font or end < 0 or fend < 0:
+        return None
+    m = re.search(r"<r(-?\d+(?:\.\d+)?)>", words, re.I)
+    angle = float(m.group(1)) if m else 0.0
+    text = re.sub(r"<[^<>]*>", "", words).strip()
+    if not text:
+        return None
+    height = _doubles_at(b, fend, 1e-6, 0.1, n=1)
+    at = _doubles_at(b, end, -1.0, 1.0)
+    if height is None:
+        return None
+    if at is None:
+        # the anchor is also the sketch's own point, for a record that writes no pair
+        if not sk.points:
+            return None
+        at = sk.points[sk.point_order[0]] if sk.point_order else next(iter(sk.points.values()))
+    return SketchText(text=text, font=font, height=height[0], at=(at[0], at[1]), angle=angle)
