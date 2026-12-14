@@ -1431,12 +1431,12 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                  "edges": [list(m) for m, _n in picked], "edge_names": [n for _m, n in picked]}
             if f.kind == "fillet":
                 g["tangent_chain"] = False
-                g["radius"] = param_name(f.name, "D1")
+                g["radius"] = repr(round(f.radius_mm, 9))
             else:
                 # which face the distance runs along: SolidCraft's `flip`, tried both ways
-                g["distance"] = param_name(f.name, "D1")
+                g["distance"] = repr(round(f.radius_mm, 9))
                 if f.chamfer_mm2 is not None:
-                    g["distance2"] = param_name(f.name, "D2")
+                    g["distance2"] = repr(round(f.chamfer_mm2, 9))
                 elif abs(f.chamfer_deg - 45) > 1e-9:
                     g["angle"] = f"{round(f.chamfer_deg, 9)} deg"
                 if (fillets or {}).get("flip:" + f.name):
@@ -1461,7 +1461,7 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                       [f"a{n + 1}" for n in range(len(sk.arcs)) if n not in sk.construction_arcs] + \
                       [f"c{n + 1}" for n in range(len(sk.circles)) if n not in sk.construction_circles]
                 g = {"id": nid, "name": f.name, "type": "sheet_contour", "sketch": ids[f.profile],
-                     "curves": cur, "distance": param_name(f.name, "D2"), "suppressed": False}
+                     "curves": cur, "distance": repr(round(f.depth_mm, 9)), "suppressed": False}
             out.append(g)
             first = False
         elif f.kind in ("sweep", "sweepcut"):
@@ -1686,17 +1686,17 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                 # each on the axis the part's own solid gives it (_hole_point_axes)
                 for k, (pt, a) in enumerate(f.hole_axes):
                     g = {"id": nid, "name": f.name if not k else f"{f.name} ({k + 1})", "type": "hole",
-                         "suppressed": False, "diameter": param_name(f.name, "diameter"),
+                         "suppressed": False, "diameter": repr(h["diameter"]),
                          "direction": [-c for c in a] if flip else list(a),
                          "position": [c * 1000 for c in pt]}
                     if "depth" in h and not through:
-                        g["depth"] = param_name(f.name, "depth")
+                        g["depth"] = repr(h["depth"])
                     if "cs_diameter" in h:
-                        g["hole"] = {"type": "countersink", "cs_diameter": param_name(f.name, "cs_diameter"),
+                        g["hole"] = {"type": "countersink", "cs_diameter": repr(h["cs_diameter"]),
                                      "cs_angle": f"{h.get('cs_angle', 90)} deg"}
                     elif "cb_diameter" in h:
-                        g["hole"] = {"type": "counterbore", "cb_diameter": param_name(f.name, "cb_diameter"),
-                                     "cb_depth": param_name(f.name, "cb_depth")}
+                        g["hole"] = {"type": "counterbore", "cb_diameter": repr(h["cb_diameter"]),
+                                     "cb_depth": repr(h["cb_depth"])}
                     elif "tip_angle" in h and "depth" in g:
                         g["hole"] = {"type": "drilled", "tip_angle": f"{h['tip_angle']} deg"}
                     out.append(g)
@@ -1716,7 +1716,7 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                 # its only point the sketch's origin (a hole on a part's axis): SolidCraft's fixed origin point
                 origin_only = not pids and 1 in sk.points
                 g = {"id": nid, "name": f.name, "type": "hole", "suppressed": False,
-                     "diameter": param_name(f.name, "diameter"),
+                     "diameter": repr(h["diameter"]),
                      "direction": [-c for c in nrm],
                      "position": [t[k] * 1000 + sk.points[pids[0]][0] * 1000 * sk.plane[0][0][k] +
                                   sk.points[pids[0]][1] * 1000 * sk.plane[0][1][k] for k in range(3)] if pids else
@@ -1724,13 +1724,13 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                      "points": {"sketch": ids[f.profile], "ids": [f"p{p}" for p in pids] or (["origin"] if origin_only else []),
                                 **({"flip": True} if flip else {})}}
                 if "depth" in h and not through:
-                    g["depth"] = param_name(f.name, "depth")
+                    g["depth"] = repr(h["depth"])
                 if "cs_diameter" in h:
-                    g["hole"] = {"type": "countersink", "cs_diameter": param_name(f.name, "cs_diameter"),
+                    g["hole"] = {"type": "countersink", "cs_diameter": repr(h["cs_diameter"]),
                                  "cs_angle": f"{h.get('cs_angle', 90)} deg"}
                 elif "cb_diameter" in h:
-                    g["hole"] = {"type": "counterbore", "cb_diameter": param_name(f.name, "cb_diameter"),
-                                 "cb_depth": param_name(f.name, "cb_depth")}
+                    g["hole"] = {"type": "counterbore", "cb_diameter": repr(h["cb_diameter"]),
+                                 "cb_depth": repr(h["cb_depth"])}
                 elif "tip_angle" in h and "depth" in g:
                     g["hole"] = {"type": "drilled", "tip_angle": f"{h['tip_angle']} deg"}
                 out.append(g)
@@ -1758,14 +1758,15 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                 x = [c / ln for c in x]
                 y = [pull[1] * x[2] - pull[2] * x[1], pull[2] * x[0] - pull[0] * x[2], pull[0] * x[1] - pull[1] * x[0]]
                 out.append({"id": nid, "name": f.name, "type": "draft", "suppressed": False,
-                            "faces": [list(p) for p in faces], "angle": param_name(f.name, "D1"),
+                            "faces": [list(p) for p in faces], "angle": f"{round(f.draft_deg, 9)} deg",
                             "neutral": {"type": "custom", "plane": {"origin": list(origin), "x_dir": x, "y_dir": y}},
                             "pull": list(pull)})
             else:
                 faces, sign = got
+                d = repr(round(f.move_mm, 9))
                 out.append({"id": nid, "name": f.name, "type": "offset_face", "suppressed": False,
                             "faces": [list(p) for p in faces],
-                            "distance": param_name(f.name, "D1") if sign > 0 else "-" + param_name(f.name, "D1")})
+                            "distance": d if sign > 0 else "-" + d})
         elif f.kind == "plane":
             (x, y, _n), t = f.frame
             base = {"type": "custom", "plane": {"origin": [c * 1000 for c in t], "x_dir": list(x), "y_dir": list(y)}}
@@ -1781,29 +1782,10 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
 
 
 def design_tail(name: str, feats: list[Feature], out: list, nid: int) -> dict:
-    """The design from its features: the model parameters the sketches' dimensions, the
-    extrudes' depths and the fillets' radii drive."""
+    """The design from its features: only sketch dimensions are driving model parameters; feature
+    sizes (extrudes, fillets, chamfers, holes, drafts, offsets, sheet contours) are literals."""
     written = {g["name"] for g in out}
     params = [p for f in feats if f.kind == "sketch" and f.name in written for p in f.sketch.params]
-    params += [{"name": param_name(f.name, "D1"), "expr": repr(round(f.radius_mm, 9)), "model": True, "unit": "mm"}
-               for f in feats if f.kind in ("fillet", "chamfer") and f.name in written]
-    params += [{"name": param_name(f.name, "D1"), "expr": f"{round(f.draft_deg, 9)} deg", "model": True, "unit": "deg"}
-               for f in feats if f.kind == "draft" and f.name in written]
-    params += [{"name": param_name(f.name, "D1"), "expr": repr(round(f.move_mm, 9)), "model": True, "unit": "mm"}
-               for f in feats if f.kind == "moveface" and f.name in written]
-    params += [{"name": param_name(f.name, "D2"), "expr": repr(round(f.chamfer_mm2, 9)), "model": True, "unit": "mm"}
-               for f in feats if f.kind == "chamfer" and f.chamfer_mm2 is not None and f.name in written]
-    params += [{"name": param_name(f.name, k), "expr": repr(v), "model": True, "unit": "mm"}
-               for f in feats if f.kind == "hole" and f.name in written for k, v in f.hole.items()
-               if k in ("diameter", "depth", "cs_diameter", "cb_diameter", "cb_depth")]
-    for g in out:  # each extrude's depth as a model parameter, named after SolidWorks' D1@<feature>
-        ext = g.get("extent") if g.get("type") == "extrude" else None
-        if ext and not ext.get("through_all"):
-            pname = param_name(g["name"], "D1")
-            params.append({"name": pname, "expr": ext["distance"], "model": True, "unit": "mm"})
-            ext["distance"] = pname
-    params += [{"name": param_name(f.name, "D2"), "expr": repr(round(f.depth_mm, 9)), "model": True, "unit": "mm"}
-               for f in feats if f.kind == "sheetbase" and f.name in written]
     d = {"format": "solidcraft/55", "name": name, "units": "mm", "params": params, "features": out, "next_id": nid}
     rules = [f for f in feats if f.kind == "sheetrule" and f.rule]
     if rules:

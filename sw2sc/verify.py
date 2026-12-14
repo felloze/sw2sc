@@ -357,17 +357,22 @@ def _canonical_face(face: dict) -> dict | None:
     out["plane_normal"] = axial(out.get("plane_normal"))
     if "plane_normal" not in face:
         out.pop("plane_normal", None)
-    cylinder = out.get("cylinder")
-    if cylinder is not None:
-        if not isinstance(cylinder, dict):
+    for key in ("cylinder", "torus", "cone"):
+        shape = out.get(key)
+        if shape is None:
+            continue
+        if not isinstance(shape, dict):
             return None
-        axis = axial(cylinder.get("axis"))
-        origin = cylinder.get("origin")
-        if not isinstance(axis, list) or not isinstance(origin, list) or len(axis) != 3 or len(origin) != 3:
+        axis = axial(shape.get("axis"))
+        if not isinstance(axis, list) or len(axis) != 3:
             return None
-        cylinder["axis"] = axis
-        along = sum(a * p for a, p in zip(axis, origin))
-        cylinder["origin"] = [p - along * a for p, a in zip(origin, axis)]
+        shape["axis"] = axis
+        if key == "cylinder":
+            origin = shape.get("origin")
+            if not isinstance(origin, list) or len(origin) != 3:
+                return None
+            along = sum(a * p for a, p in zip(axis, origin))
+            shape["origin"] = [p - along * a for p, a in zip(origin, axis)]
     return out
 
 

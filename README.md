@@ -47,6 +47,10 @@ Fillets and a few other surface types are close fits, and some of those parts op
 SolidCraft as surfaces instead of closed solids. Each conversion reports how many faces were
 fitted or left out; `--no-geometry` converts structure only.
 
+For assemblies, child configurations and hidden/suppressed state are read from the file's own
+component tree. No external configuration sidecar is read; per-configuration visibility is not
+yet decoded from `ThirdPtyStore/VisualStates`, so hidden state is the one saved in the file.
+
 **Not yet:** mates → joints; draft; full-round fillets; some sketches whose arcs are read as
 circles (their second end has no point record); standing models up (SolidWorks is Y-up).
 See `ISSUES.md`.

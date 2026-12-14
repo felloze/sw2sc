@@ -1831,8 +1831,12 @@ def _edge_refs(b: bytes, recs: list, k: int | None, end: int, fids: set, own: in
     named = {t for t, *_r in refs if tags.get(t) == "moEndFaceSurfIdRep_c"}
     if not named:
         small = {t for t, *_r in refs} - {t for t, _fd, v, _n, _o in refs if v > 1}
-        named = small if len(small) == 1 else {t for t, _fd, v, nxt, _o in refs if v in (0, 1) and nxt < 16}
-    faces = [("end" if t in named else "side", fd, v) for t, fd, v, _n, _o in refs]
+        named = small if len(small) == 1 else set()
+    # A tag can carry both a feature's sketched faces and its end faces. When the class name
+    # doesn't settle it and the tag has entity numbers above 1, decide per reference: an end
+    # face reference is 0/1 with a small next field; the same tag's other faces are sides.
+    faces = [("end" if t in named or (not named and v in (0, 1) and nxt < 16) else "side", fd, v)
+             for t, fd, v, nxt, _o in refs]
     return [(faces[n], faces[n + 1], faces[n + 2], faces[n + 3]) for n in range(0, len(faces), 4)]
 
 

@@ -66,6 +66,8 @@ class FilletWriterTests(unittest.TestCase):
         picked = {"Fillet1": [([0, 0, 0], "edge")]}
         design = features.design("Part", feats, {}, None, True, picked)
         self.assertIs(design["features"][-1]["tangent_chain"], False)
+        self.assertEqual(design["features"][-1]["radius"], "0.15")
+        self.assertEqual([p["name"] for p in design["params"]], [])
 
 
 class ReadTests(unittest.TestCase):
@@ -91,6 +93,19 @@ class ReadTests(unittest.TestCase):
         ch = [f for f in fs if f.kind == "chamfer"]
         self.assertEqual([(f.name, f.radius_mm, round(f.chamfer_deg, 6), len(f.edges)) for f in ch],
                          [("Chamfer1", 0.75, 70.0, 8)])
+
+    def test_revolved_chamfer_entities_are_side_faces(self):
+        """A revolve's face tag carries both sketched faces and end faces; a chamfer's entity
+        numbers above 1 must not all be read as SolidWorks start/top end faces."""
+        from sw2sc.swfile import SwFile
+        path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "plugin", "package",
+                            "sw2sc", "tests", "铁心.SLDPRT")
+        if not os.path.isfile(path):
+            self.skipTest("revolve/fillet/chamfer fixture not copied")
+        fs = features.read(SwFile(path))
+        ch = next(f for f in fs if f.name == "倒角1")
+        self.assertEqual(ch.edges, [(("side", 83, 5), ("side", 83, 1)),
+                                    (("side", 83, 2), ("side", 83, 6))])
 
     def test_handle_class_brought_in_inline_under_a_drifted_tag(self):
         # Sketch6: four circles on a centre rectangle's corners; the circles' handle class is

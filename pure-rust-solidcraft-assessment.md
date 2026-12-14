@@ -153,7 +153,7 @@ Python 核心转换相关（不含 GUI/测试）：
 1. **无 STEP 的 fallback 不成立**：SolidCraft 没有原始 B-rep import；cadkit 的 `importBody` 是 sldprt blob，SolidCraft 只认 STEP。要么保留 STEP 内嵌，要么只保留可编辑前缀并接受几何缺失。
 2. **cadkit 覆盖率**：真实语料 91 件 exact 32、fallback 58；31 件只保住前缀。不能承诺“所有 SLDPRT 可编辑”。
 3. **特征映射成本**：圆角/倒角/抽壳的面边引用是最大工作量，不是简单 JSON 字段改名。
-4. **多配置**：cadkit 只读保存配置；SolidCraft 配置表需要另做，可能退回当前 sidecar/同名匹配方案。
+4. **多配置**：cadkit 只读保存配置；SolidCraft 配置表需要另做，当前装配路径用实例自身的配置名加同名回退，不再有 sidecar。
 5. **Rust 生态/许可**：cadkit 0.1.0、非 Send、`panic=abort`；SLDPRT reader 有 sldprt2step/cadmpeg/sw2sc 署名要求。
 6. **重写成本**：Python 核心 10-13k 行；纯 Rust 全量重写会拖慢现有修复节奏。
 7. **宿主限制**：SolidCraft 的 import 特征只接受 STEP 文本；没有 B-rep 字段，除非上游改格式。

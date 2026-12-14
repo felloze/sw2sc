@@ -1587,11 +1587,11 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                                    "edges": once.values().cloned().collect::<Vec<_>>(), "edge_names": once.keys().cloned().collect::<Vec<_>>()});
                 if f.kind == "fillet" {
                     g["tangent_chain"] = json!(false);
-                    g["radius"] = json!(param_name(&f.name, "D1"));
+                    g["radius"] = json!(repr(round(f.radius_mm.unwrap_or(0.0), 9)));
                 } else {
-                    g["distance"] = json!(param_name(&f.name, "D1"));
-                    if f.chamfer_mm2.is_some() {
-                        g["distance2"] = json!(param_name(&f.name, "D2"));
+                    g["distance"] = json!(repr(round(f.radius_mm.unwrap_or(0.0), 9)));
+                    if let Some(d2) = f.chamfer_mm2 {
+                        g["distance2"] = json!(repr(round(d2, 9)));
                     } else if let Some(a) = f.chamfer_deg.filter(|a| (a - 45.0).abs() > 1e-9) {
                         g["angle"] = json!(format!("{} deg", repr(round(a, 9))));
                     }
@@ -1616,13 +1616,13 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                     let x = x0.map(|c| c / ln);
                     let y = [pull[1] * x[2] - pull[2] * x[1], pull[2] * x[0] - pull[0] * x[2], pull[0] * x[1] - pull[1] * x[0]];
                     out.push(json!({"id": nid, "name": f.name, "type": "draft", "suppressed": false,
-                                    "faces": got[0], "angle": param_name(&f.name, "D1"),
+                                    "faces": got[0], "angle": format!("{} deg", repr(round(f.draft_deg.unwrap_or(0.0), 9))),
                                     "neutral": {"type": "custom", "plane": {"origin": got[1], "x_dir": x, "y_dir": y}},
                                     "pull": got[2]}));
                 } else {
-                    let p = param_name(&f.name, "D1");
+                    let d = repr(round(f.move_mm.unwrap_or(0.0), 9));
                     out.push(json!({"id": nid, "name": f.name, "type": "offset_face", "suppressed": false,
-                                    "faces": got[0], "distance": if num(&got[1]) > 0.0 { p } else { format!("-{p}") }}));
+                                    "faces": got[0], "distance": if num(&got[1]) > 0.0 { d.clone() } else { format!("-{d}") }}));
                 }
             }
             "sheetbase" => {
@@ -1636,7 +1636,7 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                     cur.extend((0..sk.arcs.len()).filter(|n| !sk.construction_arcs.contains(n)).map(|n| format!("a{}", n + 1)));
                     cur.extend((0..sk.circles.len()).filter(|n| !sk.construction_circles.contains(n)).map(|n| format!("c{}", n + 1)));
                     out.push(json!({"id": nid, "name": f.name, "type": "sheet_contour", "sketch": ids[&prof],
-                                    "curves": cur, "distance": param_name(&f.name, "D2"), "suppressed": false}));
+                                    "curves": cur, "distance": repr(round(f.depth_mm.unwrap_or(0.0), 9)), "suppressed": false}));
                 }
                 first = false;
             }
@@ -1865,23 +1865,24 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 };
                 let h = &f.hole;
                 let deg = |v: Option<&Value>, dflt: &str| v.map_or(dflt.to_string(), crate::pyfmt::str_num);
+                let hstr = |k: &str| h.get(k).map(crate::pyfmt::str_num).unwrap_or_default();
                 if !f.points3d.is_empty() {
                     // one SolidCraft hole per 3D placement point (the face isn't a sketch plane),
                     // each on the axis the part's own solid gives it (hole_point_axes)
                     for (k, (pt, a)) in f.hole_axes.iter().enumerate() {
                         let mut g = json!({"id": nid, "name": if k == 0 { f.name.clone() } else { format!("{} ({})", f.name, k + 1) },
-                                           "type": "hole", "suppressed": false, "diameter": param_name(&f.name, "diameter"),
+                                           "type": "hole", "suppressed": false, "diameter": hstr("diameter"),
                                            "direction": if flip { a.map(|c| -c) } else { *a },
                                            "position": pt.map(|c| c * 1000.0)});
                         if h.contains_key("depth") && !through {
-                            g["depth"] = json!(param_name(&f.name, "depth"));
+                            g["depth"] = json!(hstr("depth"));
                         }
                         if h.contains_key("cs_diameter") {
-                            g["hole"] = json!({"type": "countersink", "cs_diameter": param_name(&f.name, "cs_diameter"),
+                            g["hole"] = json!({"type": "countersink", "cs_diameter": hstr("cs_diameter"),
                                                "cs_angle": format!("{} deg", deg(h.get("cs_angle"), "90"))});
                         } else if h.contains_key("cb_diameter") {
-                            g["hole"] = json!({"type": "counterbore", "cb_diameter": param_name(&f.name, "cb_diameter"),
-                                               "cb_depth": param_name(&f.name, "cb_depth")});
+                            g["hole"] = json!({"type": "counterbore", "cb_diameter": hstr("cb_diameter"),
+                                               "cb_depth": hstr("cb_depth")});
                         } else if h.contains_key("tip_angle") && g.get("depth").is_some() {
                             g["hole"] = json!({"type": "drilled", "tip_angle": format!("{} deg", deg(h.get("tip_angle"), ""))});
                         }
@@ -1931,17 +1932,17 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                     points["flip"] = json!(true);
                 }
                 let mut g = json!({"id": nid, "name": f.name, "type": "hole", "suppressed": false,
-                                   "diameter": param_name(&f.name, "diameter"), "direction": [-nrm[0], -nrm[1], -nrm[2]],
+                                   "diameter": hstr("diameter"), "direction": [-nrm[0], -nrm[1], -nrm[2]],
                                    "position": position, "points": points});
                 if h.contains_key("depth") && !through {
-                    g["depth"] = json!(param_name(&f.name, "depth"));
+                    g["depth"] = json!(hstr("depth"));
                 }
                 if h.contains_key("cs_diameter") {
-                    g["hole"] = json!({"type": "countersink", "cs_diameter": param_name(&f.name, "cs_diameter"),
+                    g["hole"] = json!({"type": "countersink", "cs_diameter": hstr("cs_diameter"),
                                        "cs_angle": format!("{} deg", deg(h.get("cs_angle"), "90"))});
                 } else if h.contains_key("cb_diameter") {
-                    g["hole"] = json!({"type": "counterbore", "cb_diameter": param_name(&f.name, "cb_diameter"),
-                                       "cb_depth": param_name(&f.name, "cb_depth")});
+                    g["hole"] = json!({"type": "counterbore", "cb_diameter": hstr("cb_diameter"),
+                                       "cb_depth": hstr("cb_depth")});
                 } else if h.contains_key("tip_angle") && g.get("depth").is_some() {
                     g["hole"] = json!({"type": "drilled", "tip_angle": format!("{} deg", deg(h.get("tip_angle"), ""))});
                 }
@@ -1975,49 +1976,13 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
     design_tail(name, feats, out, nid)
 }
 
-/// The design from its features: the model parameters the sketches' dimensions, the extrudes'
-/// depths and the fillets' radii drive.
-pub fn design_tail(name: &str, feats: &[Feature], mut out: Vec<Value>, nid: i64) -> Value {
+/// The design from its features: only sketch dimensions are driving model parameters; feature
+/// sizes (extrudes, fillets, chamfers, holes, drafts, offsets, sheet contours) are literals.
+pub fn design_tail(name: &str, feats: &[Feature], out: Vec<Value>, nid: i64) -> Value {
     let written: HashSet<String> = out.iter().map(|g| g["name"].as_str().unwrap_or("").to_string()).collect();
     let mut params: Vec<Value> = Vec::new();
     for f in feats.iter().filter(|f| f.kind == "sketch" && written.contains(&f.name)) {
         params.extend(f.sketch.as_ref().unwrap().params.iter().cloned());
-    }
-    for f in feats.iter().filter(|f| (f.kind == "fillet" || f.kind == "chamfer") && written.contains(&f.name)) {
-        params.push(json!({"name": param_name(&f.name, "D1"), "expr": repr(round(f.radius_mm.unwrap_or(0.0), 9)), "model": true, "unit": "mm"}));
-    }
-    for f in feats.iter().filter(|f| f.kind == "draft" && written.contains(&f.name)) {
-        params.push(json!({"name": param_name(&f.name, "D1"), "expr": format!("{} deg", repr(round(f.draft_deg.unwrap_or(0.0), 9))), "model": true, "unit": "deg"}));
-    }
-    for f in feats.iter().filter(|f| f.kind == "moveface" && written.contains(&f.name)) {
-        params.push(json!({"name": param_name(&f.name, "D1"), "expr": repr(round(f.move_mm.unwrap_or(0.0), 9)), "model": true, "unit": "mm"}));
-    }
-    for f in feats.iter().filter(|f| f.kind == "chamfer" && written.contains(&f.name)) {
-        if let Some(d2) = f.chamfer_mm2 {
-            params.push(json!({"name": param_name(&f.name, "D2"), "expr": repr(round(d2, 9)), "model": true, "unit": "mm"}));
-        }
-    }
-    for f in feats.iter().filter(|f| f.kind == "hole" && written.contains(&f.name)) {
-        for (k, v) in &f.hole {
-            if ["diameter", "depth", "cs_diameter", "cb_diameter", "cb_depth"].contains(&k.as_str()) {
-                params.push(json!({"name": param_name(&f.name, k), "expr": crate::pyfmt::str_num(v), "model": true, "unit": "mm"}));
-            }
-        }
-    }
-    for g in out.iter_mut() {
-        // each extrude's depth as a model parameter, named after SolidWorks' D1@<feature>
-        if g.get("type").and_then(Value::as_str) != Some("extrude") {
-            continue;
-        }
-        let through = g["extent"].get("through_all").and_then(Value::as_bool).unwrap_or(false);
-        if g.get("extent").is_some_and(|e| e.is_object()) && !through {
-            let pname = param_name(g["name"].as_str().unwrap_or(""), "D1");
-            params.push(json!({"name": pname, "expr": g["extent"]["distance"].clone(), "model": true, "unit": "mm"}));
-            g["extent"]["distance"] = json!(pname);
-        }
-    }
-    for f in feats.iter().filter(|f| f.kind == "sheetbase" && written.contains(&f.name)) {
-        params.push(json!({"name": param_name(&f.name, "D2"), "expr": repr(round(f.depth_mm.unwrap_or(0.0), 9)), "model": true, "unit": "mm"}));
     }
     let mut d = json!({"format": "solidcraft/55", "name": name, "units": "mm", "params": params, "features": out, "next_id": nid});
     let rules: Vec<&Feature> = feats.iter().filter(|f| f.kind == "sheetrule" && f.rule.is_some()).collect();

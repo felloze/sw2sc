@@ -5,6 +5,14 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+### Fixed
+- Fillet radii are written as numeric expressions (`"0.1"`) instead of model-parameter references (`圆角1_D1`), and the unused fillet model parameters are no longer emitted. All other feature sizes (extrude depths, chamfer distances, hole sizes, draft/offset distances, sheet-contour distances) are literals too; only sketch dimensions remain driving model parameters. Feature property fields in SolidCraft now show actual values.
+- Fillet/chamfer face references from a revolved feature: when one record tag carries both sketched faces and end faces, entity numbers above 1 are no longer all classified as SolidWorks start/top faces. `铁心.SLDPRT` now rebuilds all five native features (revolve + two fillets + chamfer) and matches its saved solid, instead of reporting `no build to compare`.
+- Face-level shape checks normalize the axis sign of torus and cone faces as well as planes and cylinders, so a rebuilt fillet face with the opposite torus axis sign matches its saved-solid reference instead of failing with `face check: no matching rebuilt face`.
+
+### Removed
+- The configuration sidecar is gone: `tools/config_map.py` and `<assembly>.SLDASM.configs.json` are no longer read by Python or the plugin, and the generator has been deleted. Child configurations now come from each placed reference's `swConfigurationName` in `COMPINSTANCETREE`; hidden/suppressed placements come from the same tree. Per-configuration visibility is no longer available from an external map and is not claimed; `ThirdPtyStore/VisualStates` is still undecoded.
+
 ### Added (plugin)
 - **The importer opens `.sldasm`.** `convert_assembly` (Rust) ports the assembly branch of
   `solidcraft.convert` with `link_for=None`: `parse_tree` reads the file's own
@@ -109,7 +117,7 @@ Each release has a survey log in `logs/survey-<version>.md`.
   default row was unchanged. This is name matching, not a decoded per-occurrence map: a
   configuration whose only difference is which components are shown still does not change the
   model.
-- Assembly configuration switching can use an optional offline sidecar:
+- Assembly configuration switching could use an optional offline sidecar (superseded in this Unreleased cycle: the sidecar and its generator were removed):
   `tools/config_map.py` turns a per-configuration BOM CSV into
   `<assembly>.SLDASM.configs.json` with each child's configuration, suppression state and an
   optional per-instance `visibility` map. Python and the plugin read that JSON directly; neither

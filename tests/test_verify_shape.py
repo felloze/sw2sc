@@ -74,6 +74,21 @@ class ShapeDifferenceTests(unittest.TestCase):
         self.assertTrue(verify.shape_differences_within(0.5, 0.5, 1000.0))
         self.assertFalse(verify.shape_differences_within(2.0, 0.0, 1000.0))
 
+    def test_curved_surface_axes_ignore_their_sign(self):
+        torus = {"name": "F1", "exact": True, "area": 1.0, "centroid": [0.0, 0.0, 0.0],
+                 "torus": {"axis": [0.0, 1.0, 0.0], "center": [0.0, 2.5, 0.0],
+                           "major": 1.9, "minor": 0.1}}
+        flipped = json.loads(json.dumps(torus))
+        flipped["torus"]["axis"] = [0.0, -1.0, 0.0]
+        cone = {"name": "F2", "exact": True, "area": 1.0, "centroid": [0.0, 0.0, 0.0],
+                "cone": {"axis": [0.0, 1.0, 0.0], "apex": [0.0, 0.0, 0.0], "half_angle_deg": 45.0}}
+        cone2 = json.loads(json.dumps(cone))
+        cone2["cone"]["axis"] = [0.0, -1.0, 0.0]
+        self.assertTrue(verify._geometry_close(verify._canonical_face(torus),
+                                               verify._canonical_face(flipped), "", 10.0))
+        self.assertTrue(verify._geometry_close(verify._canonical_face(cone),
+                                               verify._canonical_face(cone2), "", 10.0))
+
 
 if __name__ == "__main__":
     unittest.main()

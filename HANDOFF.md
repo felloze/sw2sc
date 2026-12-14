@@ -19,7 +19,7 @@
 当前最重要的事实：
 
 - **插件运行时不依赖 SolidWorks COM**，仓库里没有 COM 代码。
-- 逐配置显隐/子件配置来自可选的离线 sidecar `<assembly>.SLDASM.configs.json`；没有 sidecar 时退化为同名配置匹配 + 文件内 `swHidden/swSuppressed`。
+- 子件配置来自 `.SLDASM` 自身 `COMPINSTANCETREE` 中每个实例的 `swConfigurationName`，退化为同名配置匹配；显隐只来自文件内 `swHidden/swSuppressed`。sidecar 已完全移除，不再读取或生成 `<assembly>.SLDASM.configs.json`。
 - Python 完整测试：**208 项通过，40 skipped**。
 - 插件已编译：`plugin/sw2sc.zip`，`plugin check` 为 **0 error / 1 warning**（申请 1024 MiB，超过默认 128 MiB）。
 - R2 POC 已跑通：cadkit 的 `ck-part` 原生特征可以直接转成 SolidCraft 原生特征，不经过 STEP；但只是 POC，未接入主路径。
@@ -66,42 +66,19 @@ SolidCraft plugin
 
 | 文件 | 作用 |
 |---|---|
-| `plugin/sw2sc-core/src/convert.rs` | 零件/装配转换、配置表、sidecar、逐实例显隐 |
+| `plugin/sw2sc-core/src/convert.rs` | 零件/装配转换、配置表、实例配置/显隐 |
 | `plugin/sw2sc-core/src/search.rs` | 重建搜索、前缀剪枝 |
 | `plugin/sw2sc-core/src/step.rs` | 按配置读实体、STEP 转换 |
 | `plugin/sw2sc-core/src/features/read.rs` | 按配置读特征流 |
 | `plugin/build.ps1` | 编译 wasm + 打包 `sw2sc.zip` |
 | `plugin/sw2sc-core/examples/convert_asm.rs` | 装配转换示例 |
 
-### 2.3 配置 sidecar
+### 2.3 配置与显隐（只来自文件内部）
 
-格式（`<assembly>.SLDASM.configs.json`）：
-
-```json
-{
-  "configs": {
-    "4102E": {
-      "动簧组件.sldasm": {"file": "动簧组件.SLDASM", "config": "4102E", "state": "normal"}
-    }
-  },
-  "assemblies": {
-    "动簧组件.sldasm": {
-      "4102E": {
-        "动簧片.sldprt": {"file": "动簧片.SLDPRT", "config": "4102EA-装配", "state": "normal"}
-      }
-    }
-  },
-  "visibility": {
-    "4102E": {"PIN:1": true, "PIN:2": false, "外壳:1": false}
-  }
-}
-```
-
-- `configs`：顶层装配每个配置的子件配置/抑制状态。
-- `assemblies`：所有父装配（含嵌套子装配）的逐配置映射。
-- `visibility`：顶层实例的逐配置显隐；显隐变化的实例会被拆成独立组件 + 独立 import 特征 + suppress 列。
-- 生成工具：`tools/config_map.py`（普通 CSV -> sidecar，不调用 SolidWorks）。
-- **没有自动从 `.SLDASM` 解码逐配置 hidden 的工具**；`visibility` 需要外部提供。这是当前最大缺口。
+- `swXmlContents/COMPINSTANCETREE` 中每个 `swReference` 的 `swConfigurationName` 给出该实例引用的子件配置；Python/Rust 都用它与同名配置回退选择该子件的保存实体，链接子装配也用它选子件实体。
+- `swHidden` / `swSuppressed` 是文件保存的单状态：Python/Rust 都据此写全局 `visibility.hidden_occurrences`，并让链接子装配的 STEP 排除这些实例。
+- 没有 sidecar 文件、没有 sidecar 生成器；两条路径都不再读取 `<assembly>.SLDASM.configs.json`。
+- **尚未解码 `ThirdPtyStore/VisualStates`**：真实装配里有该流（machine.SLDASM 13 KB、风扇 22 KB、继电器 46 KB），但它只给出 display state 名和一组对象记录，文件内没有可验证的“配置 × 实例”显隐映射。当前不能声称逐配置显隐精确。
 
 ### 2.4 R2 POC
 
@@ -126,13 +103,9 @@ POC 支持：sketch（点/线/圆/部分约束）、extrude（add/cut、blind/th
 
 ### 装配配置/显隐
 
-- 顶层实例显隐与 SolidWorks 实测基线一致（之前用 COM 测过；COM 工具已删除）。
-- 外壳：`默认/4102E/铆动簧` 隐藏，`4102E双脚/铆触点` 显示。
-- PIN：`4102E` 三根全显示；`4102E双脚` 隐藏 `PIN:2`；`默认/铆动簧/铆触点` 隐藏 `PIN:3`。
-- `NO静簧组件`：`4102E/4102E双脚/铆动簧` 隐藏。
-- `4102EA NO静簧`：`默认/铆动簧/铆触点` 隐藏。
-- 内核实体数：`默认 14 / 4102E 15 / 4102E双脚 16 / 铆动簧 10 / 铆触点 14`。
-- Python/Rust 配置表 13 列、单元格一致。
+- 当前实现只使用文件内部实例配置与保存状态：Python/Rust 对同一装配给出相同配置列名、列名对应的子件实体和全局 hidden 路径。
+- 以下五配置显隐基线来自旧的 COM + sidecar 流程，**移除 sidecar 后不再保证**：外壳在 `默认/4102E/铆动簧` 隐藏、`4102E双脚/铆触点` 显示；PIN 在 `4102E` 全显示、`4102E双脚` 隐藏 `PIN:2`、`默认/铆动簧/铆触点` 隐藏 `PIN:3`；`NO静簧组件` 在 `4102E/4102E双脚/铆动簧` 隐藏；`4102EA NO静簧` 在 `默认/铆动簧/铆触点` 隐藏；内核实体数 `14/15/16/10/14`。
+- 这些数字仅作为未来 `VisualStates` 解码的回归目标，不是当前输出。
 
 ### 缺失配置实体
 
@@ -144,7 +117,7 @@ POC 支持：sketch（点/线/圆/部分约束）、extrude（add/cut、blind/th
 ```powershell
 cd d:/CT/sw2sc-asm
 python -m unittest discover -s tests
-# 208 tests, OK (skipped=40)
+# 208 tests, OK (skipped=43)
 
 cd plugin
 cargo test --release -p sw2sc-core
@@ -169,13 +142,13 @@ GUI 测试使用 `ProxyHandler({})` 绕过 Windows 机器级代理；不要再�
    cadkit 的 `importBody` 是 sldprt blob，SolidCraft 不认。  
    所以“完全不用 STEP”只能覆盖完整原生特征；fallback 必须 STEP 或接受几何缺失。
 
-3. **配置 sidecar 是离线契约**  
-   插件运行时不读 SolidWorks；sidecar 是纯 JSON。  
-   没有 sidecar 时不要假装能还原精确显隐。
+3. **不读外部配置映射**  
+   插件运行时不读 SolidWorks，也不读 `.configs.json`；子件配置与显隐只来自装配自身的实例树。  
+   没有逐配置显隐数据时不要声称精确。
 
-4. **显隐变化的实例要拆分组件**  
+4. **不再按 sidecar 拆分显隐实例**  
    SolidCraft 配置表按 feature suppress，不按 occurrence。  
-   所以 `PIN:2`/`PIN:3` 这类要拆成独立 component/import feature，再写 suppress 列。
+   只有从文件自身解出逐配置显隐后，才需要把 `PIN:2`/`PIN:3` 这类实例拆成独立 component/import feature 并写 suppress 列。
 
 5. **前缀剪枝是保守的**  
    `verify._prefix_state` / Rust `prefix_state` 只在“明确没有候选改变实体”时标记死前缀；不要为了速度把下游递归失败也标死。
@@ -184,14 +157,13 @@ GUI 测试使用 `ProxyHandler({})` 绕过 Windows 机器级代理；不要再�
 
 ## 5. 已知限制/坑
 
-- **没有自动离线 hidden 解码**：`ThirdPtyStore/VisualStates` 尚未完全解码；`visibility` 需要外部 sidecar。  
-  不要声称“新装配无需 sidecar 也能精确显隐”。
+- **没有逐配置 hidden 解码**：`ThirdPtyStore/VisualStates` 已定位到真实装配中，但 display state 记录尚未解成“配置 × 实例”。`visibility` 只能来自文件内单状态，不能声称逐配置精确。
 - **R2 覆盖率**：cadkit 真实语料 91 件中 exact 32、fallback 58；31 件只保住前缀。  
   不能承诺所有 SLDPRT 完整可编辑。
 - **没有 SLDPRT writer**：只能导出 STEP，不能回写 `.sldprt`。
 - **多配置**：cadkit 只读保存配置；SolidCraft 配置表需要另外处理。
 - **插件内存**：1024 MiB 警告是预期；手动安装需提高 Max plugin memory。
-- **私有夹具**：`%USERPROFILE%\.sw2sc-private` 不存在时只跑内置测试，40 skipped 是正常的。
+- **私有夹具**：`%USERPROFILE%\.sw2sc-private` 不存在时只跑内置测试，43 skipped 是当前基线。
 - **SolidWorks COM**：仓库中已删除；不要重新引入 `sw_pin_vis.cs` / `config_visibility.py`。
 - **cadkit 外部示例**：`D:/CT/cadkit-kernel/crates/ck-swedit/examples/history.rs` 是 POC 临时文件，不在本仓库；如果不想污染 cadkit，可删除或移到独立工具仓库。
 - **R2 适配器当前只支持 POC 子集**：不要直接用于生产。
@@ -223,7 +195,7 @@ git commit -m "Add handoff and R2 POC assessment"
 
 ### P0：先把离线显隐做完整
 
-- 解码 `ThirdPtyStore/VisualStates`，或提供离线 sidecar 生成器；
+- 解码 `ThirdPtyStore/VisualStates`，不再用任何外部 sidecar；
 - 目标：没有 SolidWorks 也能为新装配生成 `visibility`；
 - 用当前已知的五配置基线做回归（外壳/PIN/NO/NC/4102EA）。
 
@@ -299,7 +271,7 @@ git -c http.sslVerify=false -c http.proxy=http://127.0.0.1:26561 push
 - [ ] 插件：`plugin/sw2sc.zip` 已编译，0 error / 1 memory warning
 - [ ] 测试：208 pass / 40 skipped
 - [ ] 不引入 SolidWorks COM
-- [ ] sidecar 缺失时明确告知用户“显隐为近似”
+- [x] sidecar 已完全移除，显隐只来自文件内部状态（非逐配置）
 - [ ] R2 只作为 POC，不要承诺完整可编辑
 - [ ] cadkit 外部示例是否保留，先确认
 
@@ -307,4 +279,4 @@ git -c http.sslVerify=false -c http.proxy=http://127.0.0.1:26561 push
 
 ## 10. 一句话交接
 
-**主转换路径已经可用且不依赖 SolidWorks COM；精确装配显隐依赖离线 sidecar。R2 已证明 cadkit 特征历史能驱动 SolidCraft 原生特征，但覆盖率/适配器还不足以产品化。**
+**主转换路径已经可用且不依赖 SolidWorks COM 或 sidecar；子件配置来自文件内部实例，显隐仍是保存的单状态。R2 已证明 cadkit 特征历史能驱动 SolidCraft 原生特征，但覆盖率/适配器还不足以产品化。**

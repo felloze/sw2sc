@@ -550,9 +550,16 @@ fn edge_refs(b: &[u8], recs: &[Record], k: Option<usize>, end: usize, fids: &Has
         let all: HashSet<u16> = refs.iter().map(|r| r.0).collect();
         let big: HashSet<u16> = refs.iter().filter(|r| r.2 > 1).map(|r| r.0).collect();
         let small: HashSet<u16> = all.difference(&big).copied().collect();
-        named = if small.len() == 1 { small } else { refs.iter().filter(|r| r.2 <= 1 && r.3 < 16).map(|r| r.0).collect() };
+        named = if small.len() == 1 { small } else { HashSet::new() };
     }
-    let faces: Vec<FaceRef> = refs.iter().map(|r| FaceRef { side: !named.contains(&r.0), fid: r.1, v: r.2 }).collect();
+    // One tag can carry both a feature's sketched faces and its end faces. When the class name
+    // doesn't settle it and the tag has entity numbers above 1, decide per reference: an end
+    // face reference is 0/1 with a small next field; the same tag's other faces are sides.
+    let faces: Vec<FaceRef> = refs.iter().map(|r| FaceRef {
+        side: !named.contains(&r.0) && !(named.is_empty() && r.2 <= 1 && r.3 < 16),
+        fid: r.1,
+        v: r.2,
+    }).collect();
     faces.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect()
 }
 

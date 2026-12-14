@@ -688,7 +688,7 @@ class RealPartTests(unittest.TestCase):
         d = features.design("t", f, {boss.name: ("positive", None)})
         extent = next(x for x in d["features"] if x["type"] == "extrude")["extent"]
         self.assertEqual(extent["direction"], "symmetric")
-        self.assertEqual(extent["distance"], "Boss_Extrude1_D1")
+        self.assertEqual(extent["distance"], "20.0")
 
     def test_2015_part_with_arcs(self):
         f = self.read(os.path.join(DOCS, "Part K.SLDPRT"))
@@ -728,6 +728,7 @@ class RealPartTests(unittest.TestCase):
         self.assertEqual(names["Sketch2_D2"], 150.0)
         self.assertEqual(names["Boss_Extrude1_D1"], 20.0)
         self.assertEqual(names["Sketch2_D4"], 3.0)
+        self.assertNotIn("Boss_Extrude1_D1", names)
 
     def test_offset_becomes_a_solidcraft_offset(self):
         path = os.path.join(DOCS, "Part K.SLDPRT")

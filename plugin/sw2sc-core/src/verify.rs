@@ -151,18 +151,24 @@ fn canonical_face(face: &Value) -> Option<Value> {
     if let Some(normal) = face.get_mut("plane_normal") {
         axial_sign(normal);
     }
-    if let Some(cylinder) = face.get_mut("cylinder").and_then(Value::as_object_mut) {
-        if let Some(axis) = cylinder.get_mut("axis") {
-            axial_sign(axis);
-        }
-        // Moving a cylinder's origin along its axis describes the same infinite surface.
-        let axis = cylinder.get("axis")?.as_array()?.iter().map(Value::as_f64).collect::<Option<Vec<_>>>()?;
-        let origin = cylinder.get("origin")?.as_array()?.iter().map(Value::as_f64).collect::<Option<Vec<_>>>()?;
-        if axis.len() != 3 || origin.len() != 3 {
+    for key in ["cylinder", "torus", "cone"] {
+        let Some(shape) = face.get_mut(key) else { continue };
+        let Some(shape) = shape.as_object_mut() else { return None };
+        let axis_value = shape.get_mut("axis")?;
+        axial_sign(axis_value);
+        let axis = axis_value.as_array()?.iter().map(Value::as_f64).collect::<Option<Vec<_>>>()?;
+        if axis.len() != 3 {
             return None;
         }
-        let along = axis.iter().zip(&origin).map(|(a, p)| a * p).sum::<f64>();
-        cylinder["origin"] = json!(origin.iter().zip(&axis).map(|(p, a)| p - along * a).collect::<Vec<_>>());
+        if key == "cylinder" {
+            // Moving a cylinder's origin along its axis describes the same infinite surface.
+            let origin = shape.get("origin")?.as_array()?.iter().map(Value::as_f64).collect::<Option<Vec<_>>>()?;
+            if origin.len() != 3 {
+                return None;
+            }
+            let along = axis.iter().zip(&origin).map(|(a, p)| a * p).sum::<f64>();
+            shape.insert("origin".into(), json!(origin.iter().zip(&axis).map(|(p, a)| p - along * a).collect::<Vec<_>>()));
+        }
     }
     Some(Value::Object(face))
 }
@@ -343,6 +349,21 @@ mod tests {
         let (a, b, c) = (canonical_face(&face).unwrap(), canonical_face(&equivalent).unwrap(), canonical_face(&shifted).unwrap());
         assert!(geometry_close(&a, &b, "", 100.0));
         assert!(!geometry_close(&a, &c, "", 100.0));
+    }
+
+    #[test]
+    fn curved_surface_axes_ignore_their_sign() {
+        let torus = json!({"name": "F1", "exact": true, "area": 1.0, "centroid": [0.0, 0.0, 0.0],
+                           "torus": {"axis": [0.0, 1.0, 0.0], "center": [0.0, 2.5, 0.0],
+                                     "major": 1.9, "minor": 0.1}});
+        let mut flipped = torus.clone();
+        flipped["torus"]["axis"] = json!([0.0, -1.0, 0.0]);
+        let cone = json!({"name": "F2", "exact": true, "area": 1.0, "centroid": [0.0, 0.0, 0.0],
+                          "cone": {"axis": [0.0, 1.0, 0.0], "apex": [0.0, 0.0, 0.0], "half_angle_deg": 45.0}});
+        let mut cone2 = cone.clone();
+        cone2["cone"]["axis"] = json!([0.0, -1.0, 0.0]);
+        assert!(geometry_close(&canonical_face(&torus).unwrap(), &canonical_face(&flipped).unwrap(), "", 10.0));
+        assert!(geometry_close(&canonical_face(&cone).unwrap(), &canonical_face(&cone2).unwrap(), "", 10.0));
     }
 
     #[test]
