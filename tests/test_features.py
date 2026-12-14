@@ -444,6 +444,22 @@ class SavedSketchGeometryTests(unittest.TestCase):
             features.sketch_feature(diagonal, 1)
             self.assertEqual(diagonal.params, [])
 
+    def test_point_distance_fallback_accepts_a_tied_measure_in_point_order(self):
+        sk = sketch({1: (100, 0), 2: (100, 10), 3: (120, 100), 4: (120, 110)})
+        sk.dims = [("D2", "sgPntPntDist", 0.010, [("sgPointHandle", 998), ("sgPointHandle", 999)])]
+        written = features.sketch_feature(sk, 1)
+        self.assertEqual([p["name"] for p in sk.params], ["S_D2"])
+        self.assertEqual(sk.dims_skipped, [])
+        self.assertEqual(written["sketch"]["constraints"][0]["type"], "distance")
+
+    def test_vertical_relation_allows_extra_point_operands(self):
+        sk = sketch({1: (0, 0), 2: (0, 10), 3: (0, 5)}, lines=[(1, 2)])
+        sk.curve_of = {("line", 4): "l1"}
+        sk.relations = [(5, [[("line", 4), ("point", 1), ("point", 3)]])]
+        written = features.sketch_feature(sk, 1)
+        self.assertEqual(sk.relations_skipped, 0)
+        self.assertEqual([c["type"] for c in written["sketch"]["constraints"]], ["vertical"])
+
     def test_contour_filter_preserves_positional_dimension_references(self):
         sk = sketch({9: (99, 0), 20: (0, 0), 4: (5, 0), 8: (10, 0)}, lines=[(20, 4), (4, 8)])
         sk.dims = [("D5", "sgPntPntDist", 0.005, [("sgPointHandle", 1), ("sgPointHandle", 2)])]

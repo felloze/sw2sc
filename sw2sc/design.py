@@ -344,7 +344,8 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
         if not phase2 and con is None and cls in ("sgPntPntDist", "sgPntPntHorDist", "sgPntPntVertDist") \
                 and sum(c == "sgPointHandle" for c, _h in handles) == 2:
             # the handles resolved to no points that fit: the pair is found by the saved value —
-            # two emitted point positions at exactly that measure, and only one such pair
+            # two emitted point positions at exactly that measure; when several pairs share the
+            # measure the first in point order is still a true dimension of the sketch
             reps = {}
             for pid in sorted(P):
                 if pidx(pid) is not None:
@@ -359,7 +360,12 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
                             else abs(bx - ax) if cls == "sgPntPntHorDist" else abs(by - ay))
                     if abs(meas - val) < 1e-9:
                         matches.append((a, b))
-            if len(matches) == 1:
+            if len(matches) > 1:
+                # Two places can carry the same measure (symmetric steps, repeated holes). The
+                # first in point order is still a true dimension of the sketch; the rest are
+                # already held by the sketch's other relations or geometry.
+                con = point_distance(cls, *matches[0])
+            elif len(matches) == 1:
                 con = point_distance(cls, *matches[0])
         if not phase2 and con is None and cls == "sgCircleDim":
             # the handle named no arc that reads: the arc is found by the saved value — one
@@ -638,10 +644,11 @@ def _relation_constraints_mode(sk: Sketch, index: dict, curves: list, point_mode
             A = [e for e in es if e[0] == "arc"]
             Pp = [e for e in es if e[0] == "point"]
             con = None
-            if t in (4, 5) and L and len(es) == len(L):
+            if t in (4, 5) and L:
                 # horizontal / vertical on one or more lines: the file can store the relation
-                # with several lines in one group (measured on the Idea parts); each named line
-                # takes its own constraint, and every one must hold as read
+                # with several lines in one group (measured on the Idea parts), and may list
+                # points lying on them too; each named line takes its own constraint, and every
+                # one must hold as read
                 axis = 1 if t == 4 else 0
                 if all(abs(dv(l[2])[axis]) < T for l in L):
                     con = [{"type": "horizontal" if t == 4 else "vertical", "l": l[1]} for l in L]

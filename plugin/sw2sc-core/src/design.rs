@@ -449,7 +449,8 @@ fn run_dims(sk: &mut Sketch, dims: &[crate::features::Dim], index: &IndexMap<u32
             && d.handles.iter().filter(|h| h.cls == "sgPointHandle").count() == 2
         {
             // the handles resolved to no points that fit: the pair is found by the saved value —
-            // two emitted point positions at exactly that measure, and only one such pair
+            // two emitted point positions at exactly that measure; when several pairs share the
+            // measure the first in point order is still a true dimension of the sketch
             let mut reps: IndexMap<(i64, i64), u32> = IndexMap::new();
             let mut sorted_pids: Vec<u32> = p.keys().copied().collect();
             sorted_pids.sort_unstable();
@@ -473,7 +474,7 @@ fn run_dims(sk: &mut Sketch, dims: &[crate::features::Dim], index: &IndexMap<u32
                     }
                 }
             }
-            if matches.len() == 1 {
+            if !matches.is_empty() {
                 con = point_distance(cls, val, matches[0].0, matches[0].1, &p, &pidx);
             }
         }
@@ -814,9 +815,9 @@ fn relation_constraints_mode(sk: &mut Sketch, index: &IndexMap<u32, usize>, curv
             let ps: Vec<(usize, (f64, f64))> = es.iter().filter_map(|e| if let Ent::Point(i, q) = e { Some((*i, *q)) } else { None }).collect();
             let mut con: Option<Vec<Value>> = None;
             // horizontal / vertical on one or more lines: the file can store the relation with
-            // several lines in one group (measured on the Idea parts); each named line takes its
-            // own constraint, and every one must hold as read
-            if (t == 4 || t == 5) && !ls.is_empty() && es.len() == ls.len() {
+            // several lines in one group (measured on the Idea parts), and may list points lying
+            // on them too; each named line takes its own constraint, and every one must hold as read
+            if (t == 4 || t == 5) && !ls.is_empty() {
                 let axis = if t == 4 { 1 } else { 0 };
                 if ls.iter().all(|(_, l)| { let v = dv(*l); [v.0, v.1][axis].abs() < T }) {
                     let ty = if t == 4 { "horizontal" } else { "vertical" };
@@ -2185,6 +2186,36 @@ mod tests {
             handles: vec![Handle { cls: "sgPointHandle".into(), id: 4 }, Handle { cls: "sgPointHandle".into(), id: 0 }] }];
         let _d = sketch_feature(&mut one_based, 1, true);
         assert_eq!(one_based.params[0]["name"], "S_D3");
+    }
+
+    #[test]
+    fn point_distance_fallback_accepts_a_tied_measure_in_point_order() {
+        let mut sk = Sketch::new("S", 0);
+        sk.points.extend([(1, (0.100, 0.0)), (2, (0.100, 0.010)), (3, (0.120, 0.100)), (4, (0.120, 0.110))]);
+        sk.add_plane(&(crate::features::FRONT, [0.0; 3]), "test", false);
+        sk.dims = vec![crate::features::Dim { name: "D2".into(), cls: "sgPntPntDist".into(), value: 0.010,
+            handles: vec![Handle { cls: "sgPointHandle".into(), id: 998 }, Handle { cls: "sgPointHandle".into(), id: 999 }] }];
+        let written = sketch_feature(&mut sk, 1, true);
+        assert_eq!(sk.params[0]["name"], "S_D2");
+        assert!(sk.dims_skipped.is_empty());
+        assert_eq!(written["sketch"]["constraints"][0]["type"], "distance");
+    }
+
+    #[test]
+    fn vertical_relation_allows_extra_point_operands() {
+        let mut sk = Sketch::new("S", 0);
+        sk.points.extend([(1, (0.0, 0.0)), (2, (0.0, 0.010)), (3, (0.0, 0.005))]);
+        sk.lines = vec![(1, 2)];
+        sk.curve_of.insert(("line".into(), 4), "l1".into());
+        sk.relations = vec![crate::features::Relation { kind: 5, groups: vec![vec![
+            Handle { cls: "line".into(), id: 4 },
+            Handle { cls: "point".into(), id: 1 },
+            Handle { cls: "point".into(), id: 3 },
+        ]] }];
+        sk.add_plane(&(crate::features::FRONT, [0.0; 3]), "test", false);
+        let written = sketch_feature(&mut sk, 1, true);
+        assert_eq!(sk.relations_skipped, 0);
+        assert_eq!(written["sketch"]["constraints"][0]["type"], "vertical");
     }
 
     #[test]
