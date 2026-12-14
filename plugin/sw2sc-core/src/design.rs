@@ -1616,6 +1616,11 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 // fillets module works out (`fillchamfer:<name>`), see the Python
                 let fill = if f.kind == "chamfer" { pick(&format!("fillchamfer:{}", f.name)) } else { None };
                 let groups: Vec<Value> = fill.and_then(|v| v.get("groups")).and_then(Value::as_array).cloned().unwrap_or_default();
+                let split: Vec<Value> = if f.kind == "chamfer" {
+                    pick(&format!("splitflip:{}", f.name)).and_then(Value::as_array).cloned().unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 if !groups.is_empty() {
                     for (gi, grp) in groups.iter().enumerate() {
                         let mut pts: Vec<Value> = vec![json!({"fixed": true, "id": "origin", "pos": [0.0, 0.0]})];
@@ -1651,6 +1656,35 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                                         "profiles": {"type": "curves", "loops": loops},
                                         "extent": {"convention": "total_distance", "direction": "positive",
                                                    "distance": repr(round(grp["distance"].as_f64().unwrap_or(0.0), 9))}}));
+                        nid += 1;
+                    }
+                    nid -= 1;
+                } else if !split.is_empty() {
+                    // one-sided chamfer cut in normal-sign groups, each with SolidCraft's own flip
+                    for (gi, grp) in split.iter().enumerate() {
+                        let edges = grp["edges"].as_array().cloned().unwrap_or_default();
+                        if edges.is_empty() {
+                            continue;
+                        }
+                        let mut once: IndexMap<String, Value> = IndexMap::new();
+                        for e in &edges {
+                            once.insert(e.as_array().and_then(|a| a.get(1)).and_then(Value::as_str).unwrap_or("").to_string(),
+                                        e.as_array().and_then(|a| a.first()).cloned().unwrap_or(Value::Null));
+                        }
+                        let nm = if gi == 0 { f.name.clone() } else { format!("{} ({})", f.name, gi + 1) };
+                        let mut g = json!({"id": nid, "name": nm, "type": f.kind, "suppressed": false,
+                                           "edges": once.values().cloned().collect::<Vec<_>>(),
+                                           "edge_names": once.keys().cloned().collect::<Vec<_>>()});
+                        g["distance"] = json!(repr(round(f.radius_mm.unwrap_or(0.0), 9)));
+                        if let Some(d2) = f.chamfer_mm2 {
+                            g["distance2"] = json!(repr(round(d2, 9)));
+                        } else if let Some(a) = f.chamfer_deg.filter(|a| (a - 45.0).abs() > 1e-9) {
+                            g["angle"] = json!(format!("{} deg", repr(round(a, 9))));
+                        }
+                        if grp["flip"].as_bool().unwrap_or(false) {
+                            g["flip"] = json!(true);
+                        }
+                        out.push(g);
                         nid += 1;
                     }
                     nid -= 1;
@@ -1857,8 +1891,22 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 let Some(got) = pick(&format!("pattern:{}", f.name)).and_then(Value::as_array).cloned() else {
                     return pending(name, feats, planes, choices, constraints, &selected, &face_of, out, nid, &feats[fi].name.clone());
                 };
-                let bn = by_name(&out);
-                let feats_ids: Vec<Value> = got[1].as_array().map_or(vec![], |w| w.iter().filter_map(|n| bn.get(n.as_str().unwrap_or("")).cloned()).collect());
+                // one SolidWorks feature can be several SolidCraft features (a split chamfer, a
+                // concave chamfer's fill): repeat all of them when the seed names it
+                let mut feats_ids: Vec<Value> = Vec::new();
+                if let Some(w) = got[1].as_array() {
+                    for n in w {
+                        let n = n.as_str().unwrap_or("");
+                        for x in &out {
+                            let nm = x["name"].as_str().unwrap_or("");
+                            let suffixed = nm.strip_prefix(&format!("{} (", n)).and_then(|s| s.strip_suffix(')'))
+                                .is_some_and(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()));
+                            if nm == n || suffixed {
+                                feats_ids.push(x["id"].clone());
+                            }
+                        }
+                    }
+                }
                 out.push(json!({"id": nid, "name": f.name, "type": "pattern", "suppressed": false, "features": feats_ids, "pattern": got[0]}));
             }
             "thread" => {

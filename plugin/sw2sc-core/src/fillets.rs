@@ -503,6 +503,57 @@ pub fn candidates_full(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: 
     (out, full)
 }
 
+/// The edge groups a one-sided chamfer can be cut in (port of the Python `chamfer_variants`):
+/// SolidCraft picks the reference face per edge from the face normal, so edges whose side faces
+/// point different ways need their own flip. Group by the sign of the side face's model Z normal
+/// and return every flip assignment, preferred ones first; each variant is a JSON array of
+/// {"edges": [[mid, name], ...], "flip": bool}.
+pub fn chamfer_variants(edges: &[(Value, String)], face_list: &[Value]) -> Option<Vec<Value>> {
+    let mut by_name: HashMap<&str, &Value> = HashMap::new();
+    for face in face_list {
+        if let Some(n) = face.get("name").and_then(Value::as_str) {
+            by_name.entry(n).or_insert(face);
+        }
+    }
+    let mut groups: [Vec<(Value, String)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for (mid, name) in edges {
+        let parts = split(name);
+        let pair = faces(name)?;
+        if parts.len() != 2 {
+            return None;
+        }
+        let side_part = if pair.0 .0 == "side" {
+            &parts[0]
+        } else if pair.1 .0 == "side" {
+            &parts[1]
+        } else {
+            return None;
+        };
+        let face = by_name.get(side_part.as_str())?;
+        let normal = face.get("plane_normal").filter(|v| !v.is_null())?;
+        let nz = normal.get(2).and_then(Value::as_f64)?;
+        let idx = if nz > 1e-6 { 0 } else if nz < -1e-6 { 1 } else { 2 };
+        groups[idx].push((mid.clone(), name.clone()));
+    }
+    let present: Vec<usize> = (0..3).filter(|&i| !groups[i].is_empty()).collect();
+    if present.is_empty() {
+        return None;
+    }
+    let pref: [[bool; 2]; 3] = [[false, true], [true, false], [true, false]];
+    let n = present.len();
+    let mut out = Vec::new();
+    for mask in 0..(1usize << n) {
+        let mut variant = Vec::new();
+        for (j, &gi) in present.iter().enumerate() {
+            let bit = (mask >> (n - 1 - j)) & 1;
+            let edges_json: Vec<Value> = groups[gi].iter().map(|(m, nm)| json!([m, nm])).collect();
+            variant.push(json!({"edges": edges_json, "flip": pref[gi][bit]}));
+        }
+        out.push(Value::Array(variant));
+    }
+    Some(out)
+}
+
 /// The extruded fills an added-material (concave-edge) chamfer makes, for one candidate edge
 /// set (port of the Python `chamfer_fills`). SolidCraft's chamfer only cuts; the wedge SolidWorks
 /// adds on a concave edge is written as a boss triangle extruded along the edge.

@@ -1542,11 +1542,44 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
             }
             let known = picks.known.clone();
             let faces = if f.kind == "chamfer" { ctx.body_faces(&d) } else { Vec::new() };
+            let flips = flips_for(&f, 1e-6);
+            let asymmetric = flips.len() > 1;
             let (cands, full) = fillets::candidates_full(&d, &f, ctx.feats, ctx.ev, known.as_deref().map(|v| v.as_slice()));
             for (edges, amaps) in cands.into_iter().take(MAX_FILLET_CHOICES) {
                 let amaps = Rc::new(amaps);
-                for flip in flips_for(&f, 1e-6) {
-                    let mut p2 = picks.with(&f.name, edges_value(&edges)).with(&format!("flip:{}", f.name), json!(flip));
+                // SolidCraft picks a one-sided chamfer's reference face per edge from the face
+                // normal; edges facing different ways need their own flip, so split them into
+                // normal-sign groups and try each flip assignment (preferred ones first).
+                let mut variants: Vec<Vec<(Vec<(Value, String)>, bool)>> = Vec::new();
+                if asymmetric && f.kind == "chamfer" {
+                    if let Some(vs) = fillets::chamfer_variants(&edges, &faces) {
+                        for v in vs {
+                            let mut groups: Vec<(Vec<(Value, String)>, bool)> = Vec::new();
+                            for g in v.as_array().cloned().unwrap_or_default() {
+                                let eds: Vec<(Value, String)> = g["edges"].as_array().cloned().unwrap_or_default().iter()
+                                    .filter_map(|e| {
+                                        let a = e.as_array()?;
+                                        Some((a.first()?.clone(), a.get(1)?.as_str()?.to_string()))
+                                    }).collect();
+                                groups.push((eds, g["flip"].as_bool().unwrap_or(false)));
+                            }
+                            variants.push(groups);
+                        }
+                    }
+                }
+                if variants.is_empty() {
+                    variants = flips.iter().map(|&flip| vec![(edges.clone(), flip)]).collect();
+                }
+                for groups in variants {
+                    let only = if groups.len() == 1 { Some(groups[0].1) } else { None };
+                    let mut p2 = picks.with(&f.name, edges_value(&edges))
+                        .with(&format!("flip:{}", f.name), json!(only.unwrap_or(groups[0].1)));
+                    if asymmetric {
+                        let split: Vec<Value> = groups.iter()
+                            .map(|(es, fl)| json!({"edges": edges_value(es), "flip": fl}))
+                            .collect();
+                        p2 = p2.with(&format!("splitflip:{}", f.name), Value::Array(split));
+                    }
                     p2.known = Some(amaps.clone());
                     let (_d, r) = ctx.prefix(choices, &p2, &f.name);
                     if ok_at(ctx, sh, &r, i) && sh.reachable(rf.as_ref(), r.as_ref().unwrap(), i) {
@@ -1555,14 +1588,16 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                         }
                     }
                     if f.kind == "chamfer" {
-                        // a concave-edge chamfer adds material, which SolidCraft's chamfer cannot
-                        // make: try the same edge set as an extruded fill (see the Python)
-                        if let Some(fill) = fillets::chamfer_fills(&d, &f, &edges, flip, &faces, &full) {
-                            let p3 = p2.with(&format!("fillchamfer:{}", f.name), fill);
-                            let (_d3, r3) = ctx.prefix(choices, &p3, &f.name);
-                            if ok_at(ctx, sh, &r3, i) && sh.reachable(rf.as_ref(), r3.as_ref().unwrap(), i) {
-                                if step(ctx, sh, i + 1, choices, &p3, r3.unwrap().volume, sink) {
-                                    return true;
+                        if let Some(flip) = only {
+                            // a concave-edge chamfer adds material, which SolidCraft's chamfer cannot
+                            // make: try the same edge set as an extruded fill (see the Python)
+                            if let Some(fill) = fillets::chamfer_fills(&d, &f, &edges, flip, &faces, &full) {
+                                let p3 = p2.with(&format!("fillchamfer:{}", f.name), fill);
+                                let (_d3, r3) = ctx.prefix(choices, &p3, &f.name);
+                                if ok_at(ctx, sh, &r3, i) && sh.reachable(rf.as_ref(), r3.as_ref().unwrap(), i) {
+                                    if step(ctx, sh, i + 1, choices, &p3, r3.unwrap().volume, sink) {
+                                        return true;
+                                    }
                                 }
                             }
                         }

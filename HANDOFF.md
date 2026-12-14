@@ -2,7 +2,7 @@
 
 日期：2026-12-14（提交于 2026-12-15 凌晨）  
 分支：`feature/asm-import`  
-基线：`30ae6cb`（本轮改动与本文档在同一个提交中，提交号见 `git log`）  
+基线：`b255ca3`（本轮同步与本文档在同一个提交中，提交号见 `git log`）  
 工作区：已跟踪源码已提交；`plugin/sw2sc.zip` 不入库。
 
 ---
@@ -26,7 +26,7 @@
 - 已用本机 cadkit-kernel 的保存状态工具确认：G9KC 的每个特征都有保存的实体状态，可作逐特征校验。
 - 本轮实现了：**凹边倒角的填充重建**（Python + Rust）、**共面合并后的按面对边回退**
   （Python + Rust）、**线性阵列 seed 的后缀搜索**（Python + Rust）、
-  **非对称倒角的分边 flip 分组**（目前只有 Python）。
+  **非对称倒角的分边 flip 分组**（Python + Rust）。
 - 手写完整设计（带分边 flip、正确阵列方向）最终体积/面积与文件完全一致：
   `46048.7458378707 / 14816.1356874775`（文件 `46048.7458378717 / 14816.1356874783`），
   `verify.same` 和 `verify.same_shape`（布尔差）为 True；
@@ -115,8 +115,10 @@ SolidCraft 的单边倒角按每条边的**面法线**选参考面，同一个�
   `51152.943 / 9826.391` 一致。
 - `倒角2`（1.5 mm × 12°）只有 zero 组，正确 flip 为 False；
   `倒角5`（0.45 mm × 75°）同样只有 zero 组，正确 flip 为 True。
-- **Rust 还没有移植 `chamfer_variants`/`splitflip` 和 pattern 的拆分特征名展开**。
-  Rust 目前已有：`chamfer_fills`、candidates 回退、pattern 后缀 seed。
+- Rust 侧已同步：`fillets.rs::chamfer_variants`、`design.rs` 的 `splitflip` 分支和
+  pattern 拆分特征名展开、`search.rs` 的分组 flip 搜索。
+  `cargo test --release -p sw2sc-core --lib` 102 项通过，`build.ps1` 已重编
+  `plugin/sw2sc.zip`。
 
 ### 2.6 验证
 
@@ -132,9 +134,24 @@ cargo test --release -p sw2sc-core --lib
 test result: ok. 102 passed; 0 failed
 ```
 
-完整 Python 套件、最新 Rust 改动的插件编译/安装与 G9KC 插件端到端测试本轮**没有重跑**。
-Rust 侧在 `30ae6cb` 之后还改过 `chamfer_fills`、candidates 回退、pattern 后缀；
-提交前最后一次 `cargo test --lib` 通过，但 `plugin/sw2sc.zip` 需要重新构建。
+本轮同步后还实跑了：
+
+```text
+cd plugin
+pwsh -NoProfile -File build.ps1   # Rust wasm + plugin/package/sw2sc/sw2sc.wasm + sw2sc.zip
+& 'D:\Program Files\SolidCraft\solidcraft-cli.exe' plugin check sw2sc.zip
+# 0 error(s), 1 warning(s)（memory_mib 1024 > 128，预期）
+```
+
+插件端到端（临时目录，不提交私有样本）：
+
+```text
+plugin test <临时目录> --json
+# g9kc: passed, 139986 ms
+# 输出设计: features = 1（只有 id=3 的 import），仍退回内嵌实体，没有采用特征树
+```
+
+完整 Python 套件本轮未重跑；插件端 G9KC 目前仍然会因为面级校验不通过而退回实体。
 
 ---
 
@@ -144,11 +161,14 @@ Rust 侧在 `30ae6cb` 之后还改过 `chamfer_fills`、candidates 回退、patt
   `verify.same_shape`（布尔差）通过，但 `verify.same_shape_by_faces` 为 False。
   最后一次面级 diff 在加入 `splitflip` 之前看到：`阵列(线性)1` 副本里 cut2 侧面/倒角3 等
   面几何不一致；加入 `splitflip` 后还没有重新跑这张 diff。
-- Rust 插件仍缺少 `splitflip` 移植，所以即使面级问题在 Python 修好，插件侧也还不会采用树。
+- Rust 侧已经同步 `chamfer_variants`/`splitflip` 与 pattern 拆分特征名展开，并已重编
+  `plugin/sw2sc.zip`；但面级问题没解决前，插件侧仍不会采用特征树。
 - 搜索仍很慢：G9KC 的倒角候选（34 个 × 多个 flip 组合）和阵列后缀会让搜索树变大；
-  插件 `TIME_BUDGET=300 s`，能否在预算内找到正确路径还没验证。
+  重建后的插件端到端一次约 **140 s**（`plugin test` 的 g9kc case），
+  插件 `TIME_BUDGET=300 s` 内能否走到完整正确设计还没确认。
 - 插件端 G9KC 目前仍以 “its solid, with the feature tree in the metadata
-  (the tree's rebuild didn't match the solid)” 导入（属降级结果，不是崩溃）。
+  (the tree's rebuild didn't match the solid)” 导入（属降级结果，不是崩溃）；
+  重建后 `plugin test` 输出的设计只有 1 个 import feature。
 
 ---
 
@@ -192,9 +212,9 @@ E:\CT\cadkit-kernel\target\fast\examples\state_faces.exe 'C:\Users\qishu\Desktop
 | `sw2sc/design.py` | 设计 JSON；本轮加 `fillchamfer`、`splitflip`、阵列拆分特征名展开 |
 | `sw2sc/fillets.py` | 候选边匹配；本轮加 `chamfer_fills`、`chamfer_variants`、merges 回退 |
 | `sw2sc/verify.py` | 候选搜索；本轮加凹边填充、倒角分组 flip、阵列后缀 seed |
-| `plugin/sw2sc-core/src/fillets.rs` | Rust 侧 edge/face 读取、candidates、`chamfer_fills` |
-| `plugin/sw2sc-core/src/design.rs` | Rust 侧设计写入；本轮加 `fillchamfer` |
-| `plugin/sw2sc-core/src/search.rs` | Rust 侧搜索；本轮加凹边倒角填充尝试、阵列后缀 seed |
+| `plugin/sw2sc-core/src/fillets.rs` | Rust 侧 edge/face 读取、candidates、`chamfer_fills`、`chamfer_variants` |
+| `plugin/sw2sc-core/src/design.rs` | Rust 侧设计写入；`fillchamfer`、`splitflip`、阵列拆分特征名展开 |
+| `plugin/sw2sc-core/src/search.rs` | Rust 侧搜索；凹边倒角填充尝试、分组 flip、阵列后缀 seed |
 | `plugin/sw2sc-core/src/features/read.rs` | 特征读取；`_edge_lines` 端面 kind 81 |
 
 ---
@@ -204,18 +224,17 @@ E:\CT\cadkit-kernel\target\fast\examples\state_faces.exe 'C:\Users\qishu\Desktop
 1. 先对加入 `splitflip` 后的完整设计重新做面级 diff，找出 `same_shape_by_faces` 仍失败的面；
    重点看特征拆分后的阵列副本（`倒角3`/`倒角4` 被拆成多个 chamfer，阵列 seed 是否把
    每个拆分特征都复制了、副本面是否与保存状态一致）。
-2. 把 `chamfer_variants` / `splitflip` 和 pattern 拆分特征名展开移植到 Rust，
-   重建 `plugin/sw2sc.zip`，在临时目录跑 G9KC 插件端到端测试；
-   检查插件按面校验通过后是否采用特征树。
+2. Rust 侧已经同步并重编插件；面级问题修好后，重新跑临时目录的 G9KC `plugin test`，
+   检查最终设计是否从 1 个 import feature 变为特征树。
 3. 如果搜索太慢，再优化候选剪枝/顺序；目前优先保证几何和面级校验正确。
-4. Python 与 Rust 之前约定“先改 Python 再镜像 Rust”；本轮最后一项（splitflip）
-   还没有镜像，接手时先补齐。
+4. Python 与 Rust 的 splitflip 已同步；后续仍按“先改 Python 再镜像 Rust”的约定走，
+   并在提交前跑 Python 定向测试与 `cargo test --release -p sw2sc-core --lib`。
 
 ---
 
 ## 6. 本轮提交
 
-本轮改动文件：
+上一提交 `b255ca3` 包含：
 
 ```text
 sw2sc/design.py
@@ -229,4 +248,13 @@ plugin/sw2sc-core/src/search.rs
 HANDOFF.md
 ```
 
-提交信息建议：`Rebuild concave chamfers and slanted patterns, and split one-sided chamfers`
+本次同步提交（Rust 侧 splitflip + 文档更新）包含：
+
+```text
+plugin/sw2sc-core/src/design.rs
+plugin/sw2sc-core/src/fillets.rs
+plugin/sw2sc-core/src/search.rs
+HANDOFF.md
+```
+
+提交信息建议：`Sync one-sided chamfer flip groups into the plugin`
