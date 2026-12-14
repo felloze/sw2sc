@@ -62,6 +62,9 @@ pub fn param_name(sketch: &str, dim: &str) -> String {
 /// model space, mm), its points and curves. Sets the sketch's params, offsets, skips.
 pub fn sketch_feature(sk: &mut Sketch, fid: i64, constraints: bool) -> Value {
     let ([x, y, _n], t) = sk.plane().expect("a sketch with a plane");
+    // the frame turned a half turn: a face plane's x and y directions may be read either way
+    // round, and the turn puts the sketch on the plane origin's other side
+    let (x, y) = if sk.flip_frame { (x.map(|c| -c), y.map(|c| -c)) } else { (x, y) };
     let mut pts: Vec<Value> = vec![json!({"fixed": true, "id": "origin", "pos": [0.0, 0.0]})];
     let mut index: IndexMap<u32, usize> = IndexMap::new();
     let points = sk.points.clone();
@@ -98,6 +101,17 @@ pub fn sketch_feature(sk: &mut Sketch, fid: i64, constraints: bool) -> Value {
     ids.sort();
     for pid in ids {
         pt(pid, &mut pts, &mut index);
+    }
+    if sk.flip_frame {
+        // the sketch mirrored back across the turned frame: the same place as the plane's own
+        // frame with its y direction the other way
+        for p in &mut pts {
+            if let Some(pos) = p.get_mut("pos").and_then(Value::as_array_mut) {
+                if let Some(Some(u)) = pos.first().map(Value::as_f64) {
+                    pos[0] = json!(-u);
+                }
+            }
+        }
     }
     let plane = json!({"type": "custom", "plane": {"origin": [t[0] * 1000.0, t[1] * 1000.0, t[2] * 1000.0], "x_dir": x, "y_dir": y}});
     let (cons, params) = if constraints { sketch_constraints(sk, &index, &mut curves) } else { (vec![], vec![]) };
@@ -1492,6 +1506,7 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 let fm = &mut feats[fi];
                 let skm = fm.sketch.as_mut().unwrap();
                 skm.choice = choice;
+                skm.flip_frame = pick(&format!("flipframe:{}", fm.name)).is_some();
                 let mut sk = with_centres(skm, &flips);
                 if let Some(loops) = selected.get(&fm.name) {
                     sk = select_sketch_loops(&sk, loops);

@@ -995,6 +995,10 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
             let mut unchanged: Option<(Choices, Picks, Option<f64>)> = None;
             // a cut may keep its profile and take the rest (SolidWorks' flip side to cut): tried last
             let flips: Vec<bool> = if f.kind == "cut" && !first && !f.thin_mm.is_some_and(|t| t != 0.0) { vec![false, true] } else { vec![false] };
+            // a cut whose sketch plane's frame reads either way round: the other turn puts its
+            // tool on the plane origin's other side
+            let frames: Vec<bool> = if f.kind == "cut" && !first && f.profile.is_some() { vec![false, true] } else { vec![false] };
+            for &fr in &frames {
             for &fl in &flips {
                 for side in &sides {
                     for to in &tos {
@@ -1043,6 +1047,11 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                                     if fl {
                                         p_to = p_to.with(&format!("flipside:{}", f.name), json!(true));
                                     }
+                                    if fr {
+                                        if let Some(prof) = &f.profile {
+                                            p_to = p_to.with(&format!("flipframe:{}", prof), json!(true));
+                                        }
+                                    }
                                     let (_d, r) = ctx.prefix(&c2, &p_to, &f.name);
                                     if !ok_at(ctx, sh, &r, i) {
                                         continue;
@@ -1074,6 +1083,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                         }
                     }
                 }
+            }
             }
             // no way of it changes the solid (a boss inside one before it, from the same sketch):
             // it adds nothing, and the rest goes on from the solid as it was

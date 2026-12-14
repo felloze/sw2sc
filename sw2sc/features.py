@@ -232,6 +232,7 @@ class Sketch:
     used: bool = False                                # a later feature has taken its plane reference
     choice: int = 0                                   # which candidate plane the design uses
     text: "SketchText | None" = None                  # the sketch's text, when it has one
+    flip_frame: bool = False                          # the plane's frame turned a half turn (its y direction's sign may be read either way)
 
     def add_plane(self, plane, how: str, first: bool = False) -> None:
         if isinstance(plane, list):   # candidates (a face whose axes aren't stored)

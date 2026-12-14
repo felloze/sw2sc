@@ -245,6 +245,8 @@ pub struct Sketch {
     pub choice: usize,
     /// The sketch's text, when it has one.
     pub text: Option<SketchText>,
+    /// The plane's frame turned a half turn (a face plane's y direction's sign may be read either way).
+    pub flip_frame: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

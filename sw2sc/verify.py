@@ -1080,8 +1080,11 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             sides = ["center", "inside", "outside"] if getattr(f, "thin_mm", None) else [None]
             # a cut may keep its profile and take the rest (SolidWorks' flip side to cut): tried last
             flips = [False, True] if f.kind == "cut" and not first and not getattr(f, "thin_mm", None) else [False]
+            # a cut whose sketch plane's frame reads either way round (a face plane's y direction's
+            # sign): the other turn puts its tool on the plane's other side
+            frames = [False, True] if f.kind == "cut" and not first and f.profile else [False]
             unchanged = None
-            for opt, op, to, side, sp, st, dr, fl in ((o, p, t, sd, s_, s2, d2, fs) for fs in flips for sd in sides for t in tos for p in ops
+            for opt, op, to, side, sp, st, dr, fl, fr in ((o, p, t, sd, s_, s2, d2, fs, fr) for fr in frames for fs in flips for sd in sides for t in tos for p in ops
                                                   for o in (("symmetric",) if f.mid_plane else ("positive", "negative", "symmetric"))
                                                   for s_ in ([None] + ([spans[o]] if o in spans and spans[o] > 1e-6 else []))
                                                   for s2 in [None] + starts for d2 in drops):
@@ -1105,6 +1108,8 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                     p_to = dict(p_to, **{"thin:" + f.name: side})
                 if fl:
                     p_to = dict(p_to, **{"flipside:" + f.name: True})
+                if fr:
+                    p_to = dict(p_to, **{"flipframe:" + f.profile: True})
                 _d, r = _prefix(name, feats, c2, planes, constraints, p_to, f.name, cli, tmp)
                 if not ok(r, i):
                     continue

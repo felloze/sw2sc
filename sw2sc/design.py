@@ -27,6 +27,11 @@ def sketch_feature(sk: Sketch, fid: int, constraints: bool = True) -> dict:
         sk.planes.append((((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)), (0.0, 0.0, 0.0),
                            "no plane reference: default frame"))
     (x, y, _n), t = sk.plane
+    if getattr(sk, "flip_frame", False):
+        # the same right-handed frame turned a half turn about its normal: SolidWorks writes a
+        # face plane's x and y directions either way round, and the flip puts the sketch on the
+        # other side of the plane's origin (the rebuild check picks between them)
+        x, y = tuple(-c for c in x), tuple(-c for c in y)
     pts = [{"fixed": True, "id": "origin", "pos": [0.0, 0.0]}]
     index = {}
 
@@ -53,6 +58,12 @@ def sketch_feature(sk: Sketch, fid: int, constraints: bool = True) -> dict:
         curves.append({"c": pt(ctr), "construction": n in sk.construction_circles, "id": f"c{n + 1}", "r": r * 1000, "type": "circle"})
     for pid in sorted(sk.points):   # the rest (virtual sharps, centres, points on no curve)
         pt(pid)
+    if getattr(sk, "flip_frame", False):
+        # the frame turned a half turn and the sketch mirrored back across it: the same place as
+        # the plane's own frame with its y direction the other way, which SolidWorks may write
+        # either way round on a face plane
+        for p in pts:
+            p["pos"][0] = -p["pos"][0]
     plane = {"type": "custom", "plane": {"origin": [c * 1000 for c in t], "x_dir": list(x), "y_dir": list(y)}}
     cons, params = sketch_constraints(sk, index, curves) if constraints else ([], [])
     sk.params = params
@@ -1370,6 +1381,7 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
     for f in feats:
         if f.kind == "sketch":
             f.sketch.choice = (planes or {}).get(f.name, 0)
+            f.sketch.flip_frame = bool((fillets or {}).get("flipframe:" + f.name))
             sk = with_centres(f.sketch, choices.get("arcs:" + f.name))
             if f.name in selected:
                 sk = select_sketch_loops(sk, selected[f.name])
