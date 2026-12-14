@@ -1723,9 +1723,9 @@ fn edge_lines(sw: &SwFile, feats: &mut [Feature]) {
                 .collect();
         }
     }
-    // kind 40 an end; a side is 74 on a boss, 83 on a cut (as read on our own samples)
+    // kind 40 an end, 81 another end face; a side is 74 on a boss, 83 on a cut
     let plane_of = |r: &FaceRef| -> Option<([f64; 3], [f64; 3])> {
-        let kinds: &[i64] = if r.side { &[74, 83] } else { &[40] };
+        let kinds: &[i64] = if r.side { &[74, 83] } else { &[40, 81] };
         kinds.iter().find_map(|k| planes.get(&(*k, r.fid as i64, r.v as i64)).map(|v| v[0]))
     };
     for f in feats.iter_mut() {

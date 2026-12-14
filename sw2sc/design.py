@@ -1457,28 +1457,83 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                         **({"body_names": [f.name]} if op == "new_body" else {})})
             first = False
         elif f.kind in ("fillet", "chamfer"):
-            picked = (fillets or {}).get(f.name)
-            if picked is None:      # its edges are found in the design up to here (sw2sc.fillets)
-                d = pend_tail(out, nid)
-                skip(f.name, "a fillet or chamfer: which edges to round is picked in the rebuild")
-                d["pending"] = f.name
-                return d
-            picked = list({n: (m, n) for m, n in picked}.values())   # an edge two SolidWorks faces share: once
-            g = {"id": nid, "name": f.name, "type": f.kind, "suppressed": False,
-                 "edges": [list(m) for m, _n in picked], "edge_names": [n for _m, n in picked]}
-            if f.kind == "fillet":
-                g["tangent_chain"] = False
-                g["radius"] = repr(round(f.radius_mm, 9))
+            # A chamfer on a concave edge adds material (fills the corner). SolidCraft's chamfer
+            # only cuts, so such a chamfer is written as the extruded fill(s) the fillets module
+            # works out from its edges (`fillchamfer:<name>`): each a sketch of the triangle(s) on
+            # the edge, extruded along it.
+            fill = (fillets or {}).get("fillchamfer:" + f.name) if f.kind == "chamfer" else None
+            groups = (fill or {}).get("groups") or []
+            split = (fillets or {}).get("splitflip:" + f.name) if f.kind == "chamfer" else None
+            if groups:
+                for gi, grp in enumerate(groups):
+                    pts = [{"fixed": True, "id": "origin", "pos": [0.0, 0.0]}]
+                    curves, loops = [], []
+                    for tri in grp["triangles"]:
+                        idx = []
+                        for u, v in tri:
+                            idx.append(len(pts))
+                            pts.append({"fixed": False, "id": f"p{len(pts)}", "pos": [u, v]})
+                        n0 = len(curves)
+                        curves += [{"a": idx[k], "b": idx[(k + 1) % 3], "construction": False,
+                                    "id": f"l{n0 + k + 1}", "type": "line"} for k in range(3)]
+                        loops.append([c["id"] for c in curves[n0:]])
+                    out.append({"id": nid, "name": f.name + " fill",
+                                "plane": {"type": "custom", "plane": {
+                                    "origin": list(grp["origin"]), "x_dir": list(grp["x_dir"]), "y_dir": list(grp["y_dir"])}},
+                                "suppressed": False, "type": "sketch",
+                                "sketch": {"constraints": [], "curves": curves, "points": pts,
+                                           "counters": {"a": 0, "c": 0, "k": 0, "l": len(curves)}}})
+                    nid += 1
+                    name = f.name if len(groups) == 1 else f"{f.name} ({gi + 1})"
+                    out.append({"id": nid, "name": name, "type": "extrude", "sketch": nid - 1,
+                                "suppressed": False, "operation": "join",
+                                "profiles": {"type": "curves", "loops": loops},
+                                "extent": {"convention": "total_distance", "direction": "positive",
+                                           "distance": repr(round(grp["distance"], 9))}})
+                    nid += 1
+                nid -= 1          # the loop below advances the id once more
+            elif split:
+                # one-sided chamfer cut in normal-sign groups, each with SolidCraft's own flip
+                for gi, (grp_edges, flip) in enumerate(split):
+                    if not grp_edges:
+                        continue
+                    once = list({n: (m, n) for m, n in grp_edges}.values())
+                    g = {"id": nid, "name": f.name if gi == 0 else f"{f.name} ({gi + 1})",
+                         "type": f.kind, "suppressed": False,
+                         "edges": [list(m) for m, _n in once], "edge_names": [n for _m, n in once],
+                         "distance": repr(round(f.radius_mm, 9))}
+                    if f.chamfer_mm2 is not None:
+                        g["distance2"] = repr(round(f.chamfer_mm2, 9))
+                    elif abs(f.chamfer_deg - 45) > 1e-9:
+                        g["angle"] = f"{round(f.chamfer_deg, 9)} deg"
+                    if flip:
+                        g["flip"] = True
+                    out.append(g)
+                    nid += 1
+                nid -= 1
             else:
-                # which face the distance runs along: SolidCraft's `flip`, tried both ways
-                g["distance"] = repr(round(f.radius_mm, 9))
-                if f.chamfer_mm2 is not None:
-                    g["distance2"] = repr(round(f.chamfer_mm2, 9))
-                elif abs(f.chamfer_deg - 45) > 1e-9:
-                    g["angle"] = f"{round(f.chamfer_deg, 9)} deg"
-                if (fillets or {}).get("flip:" + f.name):
-                    g["flip"] = True
-            out.append(g)
+                picked = (fillets or {}).get(f.name)
+                if picked is None:      # its edges are found in the design up to here (sw2sc.fillets)
+                    d = pend_tail(out, nid)
+                    skip(f.name, "a fillet or chamfer: which edges to round is picked in the rebuild")
+                    d["pending"] = f.name
+                    return d
+                picked = list({n: (m, n) for m, n in picked}.values())   # an edge two SolidWorks faces share: once
+                g = {"id": nid, "name": f.name, "type": f.kind, "suppressed": False,
+                     "edges": [list(m) for m, _n in picked], "edge_names": [n for _m, n in picked]}
+                if f.kind == "fillet":
+                    g["tangent_chain"] = False
+                    g["radius"] = repr(round(f.radius_mm, 9))
+                else:
+                    # which face the distance runs along: SolidCraft's `flip`, tried both ways
+                    g["distance"] = repr(round(f.radius_mm, 9))
+                    if f.chamfer_mm2 is not None:
+                        g["distance2"] = repr(round(f.chamfer_mm2, 9))
+                    elif abs(f.chamfer_deg - 45) > 1e-9:
+                        g["angle"] = f"{round(f.chamfer_deg, 9)} deg"
+                    if (fillets or {}).get("flip:" + f.name):
+                        g["flip"] = True
+                out.append(g)
         elif f.kind == "shell":
             got = (fillets or {}).get("shell:" + f.name)
             if got is None:
@@ -1626,9 +1681,16 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                 d["pending"] = f.name
                 return d
             pat, what = got
-            by_name = {x["name"]: x["id"] for x in out}
+            # one SolidWorks feature can be several SolidCraft features (a split chamfer, a
+            # concave chamfer's fill): repeat all of them when the seed names it
+            feats_ids = []
+            for n in what:
+                for x in out:
+                    nm = x["name"]
+                    if nm == n or (nm.startswith(n + " (") and nm.endswith(")") and nm[len(n) + 2:-1].isdigit()):
+                        feats_ids.append(x["id"])
             out.append({"id": nid, "name": f.name, "type": "pattern", "suppressed": False,
-                        "features": [by_name[n] for n in what if n in by_name], "pattern": pat})
+                        "features": feats_ids, "pattern": pat})
         elif f.kind == "thread":
             got = (fillets or {}).get("thread:" + f.name)
             if got is None:        # its face and start are chosen in the design so far (verify)

@@ -1,9 +1,9 @@
 # sw2sc-asm 交接文档
 
-日期：2026-12-14  
+日期：2026-12-14（提交于 2026-12-15 凌晨）  
 分支：`feature/asm-import`  
-最新提交：`79b95ed Try the other turn of a cut's sketch frame`  
-工作区：干净；`plugin/sw2sc.zip` 已按当前源码重编（zip 不入库）。
+基线：`30ae6cb`（本轮改动与本文档在同一个提交中，提交号见 `git log`）  
+工作区：已跟踪源码已提交；`plugin/sw2sc.zip` 不入库。
 
 ---
 
@@ -12,164 +12,221 @@
 这个仓库做两件事：
 
 1. **Python 转换器**：把 SolidWorks `.sldprt/.sldasm` 转成 SolidCraft `.solidcraft` 设计 JSON。
-2. **Rust WASM 插件**：在 SolidCraft 里直接打开 `.sldprt/.sldasm`，输出设计 + 导入报告；插件本身仍以 STEP 内嵌实体为主，不写原生特征树。
+2. **Rust WASM 插件**：在 SolidCraft 里直接打开 `.sldprt/.sldasm`，输出设计 + 导入报告；
+   特征树只有在**整棵树重建成功且通过宿主的校验**时才会被采用，否则退回内嵌实体。
 
-本轮（两个提交）做完的事：
+本轮继续处理 **G9KC测试座**（桌面：`C:\Users\qishu\Desktop\G9KC测试座.SLDPRT`）。
+最重要结论：
 
-- **草图文字**：解析 `sgTextHandle` / `moDimText_c` / `utCharFormat_c`，写成 SolidCraft 原生文字 link；SolidCraft 用同一字体自己画字。
-- **线性阵列方向**：从 `moLineRef_w` / `moEdgeRef_c` 解出方向边，取引用特征草图直线的方向，搜索时先于世界轴尝试。
-- **中文特征名**：`凸台` / `切除` 计入 `alt_kind`；凸台被读成切除时同时试 `join` 和 `new_body`。
-- **切除草图帧翻转**：`flipframe:<草图>` 候选，处理面平面 x/y 方向符号读反的情况。
-
-测试状态（本轮实际跑过的）：
-
-- `python -m unittest tests.test_features`：**73 项通过，6 skipped**。
-- `cargo test -p sw2sc-core --lib`：**102 项通过**。
-- `solidcraft-cli plugin check sw2sc.zip`：**0 error / 1 warning**（1024 MiB 内存，预期）。
-- 完整 Python 套件本轮**未重跑**。
+- 上一版交接里“`凸台-拉伸2` 必须 `new_body`、两个实体交叠导致 `切除-拉伸1` 差 205 mm³、
+  切除草图需要翻转帧”的结论是**调试时用错了草图1的平面**造成的。
+  搜索里正确的选择是：`草图1` 平面 1、`凸台-拉伸1` 方向 `negative`、`凸台-拉伸2` 用
+  `join`；`切除-拉伸1`/`切除-拉伸2` 平面 0、方向 `negative`，都不需要 `flipframe`。
+  这样文件保存的状态 26–30（体积/面积）可以精确对上。
+- 已用本机 cadkit-kernel 的保存状态工具确认：G9KC 的每个特征都有保存的实体状态，可作逐特征校验。
+- 本轮实现了：**凹边倒角的填充重建**（Python + Rust）、**共面合并后的按面对边回退**
+  （Python + Rust）、**线性阵列 seed 的后缀搜索**（Python + Rust）、
+  **非对称倒角的分边 flip 分组**（目前只有 Python）。
+- 手写完整设计（带分边 flip、正确阵列方向）最终体积/面积与文件完全一致：
+  `46048.7458378707 / 14816.1356874775`（文件 `46048.7458378717 / 14816.1356874783`），
+  `verify.same` 和 `verify.same_shape`（布尔差）为 True；
+  **但 `verify.same_shape_by_faces` 仍为 False**，而插件宿主用面级校验，
+  所以 G9KC 插件侧目前仍会退回“只导入实体”，还没有完全修好。
 
 ---
 
 ## 2. 本轮改动与验证
 
-### 2.1 草图文字（Python + Rust）
+### 2.1 几何纠正（G9KC）
 
-改动文件：
+搜索正确选择（Python 验证，逐状态匹配保存状态）：
 
-| 侧 | 文件 | 内容 |
-|---|---|---|
-| Python | `sw2sc/features.py` | `SketchText` dataclass、`Sketch.text` |
-| Python | `sw2sc/sketchread.py` | `_read_text` / `_named_string` / `_string_at` / `_doubles_at`，替换原来“text 不转换”的 problem |
-| Python | `sw2sc/design.py` | `text_link`，写 sketch 的 `links` |
-| Rust | `plugin/sw2sc-core/src/features/mod.rs` | `SketchText`、`Sketch.text` |
-| Rust | `plugin/sw2sc-core/src/features/sketch.rs` | `read_text` 及其 helper |
-| Rust | `plugin/sw2sc-core/src/design.rs` | `text_link` |
+| 特征 | 平面 / 方向 / 操作 |
+|---|---|
+| 草图1 | 平面 1 |
+| 凸台-拉伸1 | `negative` / `new_body` |
+| 圆角1 | 候选 0，`flip=False` |
+| 草图3 | 平面 0 |
+| 凸台-拉伸2（记录类是切除类，`alt_kind=boss`） | `positive` / `join`（不是 `new_body`） |
+| 草图4 | 平面 0 |
+| 切除-拉伸1 | `negative` / `cut`，无需 `flipframe` |
+| 切除-拉伸2 | `negative` / `cut` |
+| 凸台-拉伸3 | 平面 0 / `positive` / `join` |
+| 切除-拉伸3 | 平面 0 / `negative` |
+| 切除-拉伸4 | 平面 0 / `negative`（through all） |
+| 凸台-拉伸4 | 平面 0 / `positive` / `join` |
 
-SW 记录布局（实测 推片二 草图19）：
+保存状态对上的体积/面积（26–30）：`28160/7408`、`28100.984/7350.058`、
+`51641.670/9324.305`、`51077.730/9732.505`、`51042.690/9859.745`。
 
-- `moDimText_c`：`FF FE FF <len>` + UTF-16，值 `<r180>1B</r>` → 文本 `1B`、角度 180°。
-- 其后紧跟两个 double：文字锚点 `(4.9198, 6.4448) mm`。
-- `utCharFormat_c`：同样字符串格式，值 `仿宋`；其后紧跟一个 double：**cap height = 0.5 mm**。
-- `sgTextHandle` 后面还有 244 个缓存轮廓点（仅显示缓存，未使用）。
+### 2.2 凹边倒角：填充重建（Python + Rust）
 
-写出的 link（SolidCraft 自己保存的格式，已实测）：
+`倒角1` 是凹边倒角，会在 SolidWorks 中**增加材料**（保存状态 31 体积从 51042.690 升到
+51142.907）。SolidCraft 的 `solid.chamfer` 只会切除，直接写 native chamfer 会被拒绝。
 
-```json
-{"id":"j1","kind":"text","source":{"type":"text","text":"1B","font":"仿宋",
- "height":0.5,"at":[4.9198,6.4448],"angle":3.14159265359,"style":{"align":"center"}}}
-```
+- Python：`sw2sc/fillets.py::chamfer_fills` 从候选边、两侧平面和距离/角度算出三角棱柱，
+  写入 `fillchamfer:<name>`；`sw2sc/design.py` 把它写成 sketch + “join” extrude。
+- Rust：`plugin/sw2sc-core/src/fillets.rs::chamfer_fills`、
+  `design.rs::fillchamfer`、`search.rs` 的 chamfer 分支同样尝试。
+- G9KC `倒角1`：候选 4、`flip=True` 的填充结果体积/面积
+  `51142.907 / 9801.631`，与保存状态 31 一致；填充特征的名称仍是 `倒角1`，
+  使后续阵列可以按名字引用它。
 
-要点：
+### 2.3 共面合并后的按面对边回退（Python + Rust）
 
-- `angle` 是**弧度**，不是度。
-- `height` 是 cap height（mm）；`font` 可给字体名或 `.ttf` 路径。
-- 旋转文字加 `style.align = "center"`（SW 的 `<r180>` 文字包围盒大致以锚点居中）。
-- 只写 link、不写字形曲线时，SolidCraft 求值会按字体重生成（已实测：剥掉曲线后文字拉伸体积不变）。
-- **但**：如果引用该草图的拉伸把 `profiles` 钉死到具体曲线 id，剥掉曲线会报 `unknown complete source profile`。文字草图必须走 `profiles: all`（本仓库对无曲线草图就是这样）。
-- 真实实体上的切除实测：带 link 会切、去掉 link 不切；**特征必须写在零件所在 component 里**，否则切除看不到实体（0 效果）。
+SolidCraft 会把 SolidWorks 中分离但共面的面合并到更早的特征名下，例如 G9KC `倒角2`
+引用的 `side,169,14/16` 在重建体中不存在同名面。`fillets.candidates` 在名字求解
+没有结果时，回退为：在仍存在的端面上，与任意 side 面组合找边。
 
-### 2.2 非世界轴线性阵列（Python + Rust）
+- G9KC `倒角2` 由此得到 12 个候选；候选 0、`flip=False` 与保存状态 33
+  `51153.636 / 9825.096` 一致。
+- Rust 侧已同步同样的回退。
 
-- `sw2sc/features.py`：`PatternFeature.pattern_dirs`；`sketch_line_directions`；`_pattern_directions`（用 `_edge_refs` 读 `moLineRef_w` / `moEdgeRef_c` 引用的边，取边两侧面所属特征草图的所有直线方向，双向、去重）。
-- `sw2sc/verify.py`：线性阵列的 `axes` 先用 `pattern_dirs`，再退回 6 个世界轴；`path`（曲线驱动阵列）仍然优先。
-- Rust：`features/mod.rs::sketch_line_directions`、`features/read.rs::pattern_directions`、`search.rs` 同样的候选顺序。
+### 2.4 线性阵列 seed 后缀搜索（Python + Rust）
 
-G9KC测试座实测：
+以前只猜“最后一个实体特征 / 最后一个凸台之后 / 从最后一个凸台起”三组。现在改为
+遍历阵列前所有特征的**后缀**作为 seed 集合；cut 类起点优先，且同一类里短后缀优先。
+
+G9KC 结果：
+
+- `阵列(线性)1`：seed = `('切除-拉伸1','切除-拉伸2','倒角1','凸台-拉伸3','倒角2','倒角3')`，
+  `dir1=(-1,0,0)`，`dir2=(0,0,1)`，输入/计数/间距来自文件；
+  体积/面积 `47731.851 / 13340.992`。
+- `阵列(线性)2`：seed = `('切除-拉伸3','切除-拉伸4','凸台-拉伸4','倒角5','倒角4')`，
+  **方向应是 `dir1=(0,0,1)`，间距 7.1**（不是 x 方向；x 方向虽然体积/面积相同，但阵列位置错）。
+- `阵列(线性)3`：seed 在前一组基础上再加 `阵列(线性)2`，
+  方向 `dir1=(0,0,1)`，间距 21.7。
+
+> 注意：阵列方向只在体积/面积上匹配是不够的，必须检查保存状态的面的坐标；
+> x 方向与 z 方向的副本位置不同，但本文件里总体积/面积可能相同。
+
+### 2.5 非对称倒角的分边 flip（Python）
+
+SolidCraft 的单边倒角按每条边的**面法线**选参考面，同一个倒角特征里不同朝向的边
+会得到不同的距离/角度分配。例如 `倒角4`（用户确认：**0.60 mm × 30°，反转方向勾选**）
+的 8 条边有两类方向，单用一个 `flip` 会让其中 2 条短边的两个距离对调。
+
+- Python 新增 `sw2sc/fillets.py::chamfer_variants`：按 side 面法线的 model-Z 符号分组，
+  枚举每组的 flip（优先顺序：`pos=False`，`neg=True`，`zero=True`）。
+- `sw2sc/verify.py` 在非对称倒角时生成 `splitflip:<name>`，`sw2sc/design.py` 按组写出
+  多个 chamfer 特征（`倒角4`、`倒角4 (2)`、`倒角4 (3)`），并在阵列的 `features`
+  里把带 ` (n)` 后缀的同名拆分特征一起带上。
+- `倒角3`（1 mm × 30°）也要分组：`pos=False`、`neg=True`，与保存状态 34
+  `51152.943 / 9826.391` 一致。
+- `倒角2`（1.5 mm × 12°）只有 zero 组，正确 flip 为 False；
+  `倒角5`（0.45 mm × 75°）同样只有 zero 组，正确 flip 为 True。
+- **Rust 还没有移植 `chamfer_variants`/`splitflip` 和 pattern 的拆分特征名展开**。
+  Rust 目前已有：`chamfer_fills`、candidates 回退、pattern 后缀 seed。
+
+### 2.6 验证
+
+已实跑：
 
 ```text
-阵列(线性)1 dirs [[1, 0, 0], [0, 0, -1]]
-阵列(线性)2 dirs [[1, 0, 0], [0, 0, -1]]
-阵列(线性)3 dirs [[1, 0, 0], [0, 0, -1]]
+python -m unittest tests.test_features tests.test_fillets tests.test_verify_shape
+Ran 91 tests in 12.103s
+OK (skipped=11)
+
+cd plugin
+cargo test --release -p sw2sc-core --lib
+test result: ok. 102 passed; 0 failed
 ```
 
-**未做**：阵列的 seed 特征。记录里的 `moExtObject_c` 有一组面引用（G9KC 指向 `凸台-拉伸1` 的 1/4/2/1/3 面），目前没有用它，`what` 仍用“最后一个实体特征 / 最后一个凸台之后 / 从最后一个凸台起”三种启发式。
-
-### 2.3 中文默认名与 new_body
-
-- `sw2sc/features.py` 与 Rust `read.rs`：`Boss|Бобышка|凸台`、`Cut|Вырез|Enl|切除` 设置 `alt_kind`。
-- `verify.py` / `search.rs`：`alt_kind == "boss"` 时操作试 `join` 和 `new_body`。
-
-G9KC `凸台-拉伸2`（记录类是切除类、名字是凸台、SolidWorks 里“合并结果”未勾选）：
-
-| 操作 | 体积 |
-|---|---|
-| 默认（cut） | 21968.24 |
-| join | 45465.13 |
-| **new_body** | **51597.87** |
-
-两实体 `28100.98 + 23540.69 = 51641.67`，与文件状态 28 完全一致。
-
-### 2.4 切除草图帧翻转
-
-- `sw2sc/features.py`：`Sketch.flip_frame`。
-- `sw2sc/design.py`：翻转时 `x_dir`、`y_dir` 同时取反（保持右手系），并把所有点 u 取反（镜像回原位）；等价于“面平面的 y 方向读反”。
-- `sw2sc/verify.py`：首个之后的 cut 增加 `flipframe:<草图>` 候选。
-- Rust：`Sketch.flip_frame`、`design.rs` 同样处理、`search.rs` 的 `frames` 维度。
-
-注意：**只翻 `y_dir`（左手系）实测不行**——SolidCraft 只切了 1 mm；必须“转半圈 + u 镜像”的右手系写法。
+完整 Python 套件、最新 Rust 改动的插件编译/安装与 G9KC 插件端到端测试本轮**没有重跑**。
+Rust 侧在 `30ae6cb` 之后还改过 `chamfer_fills`、candidates 回退、pattern 后缀；
+提交前最后一次 `cargo test --lib` 通过，但 `plugin/sw2sc.zip` 需要重新构建。
 
 ---
 
-## 3. 当前卡点（G9KC测试座）
+## 3. 当前卡点
 
-按 `凸台-拉伸2 = new_body`、`切除-拉伸1` 翻转帧：
-
-| 状态 | 体积 |
-|---|---|
-| 文件状态 28（凸台-拉伸2 后） | 51641.67 |
-| 切除-拉伸1 后（我们） | 50872.59 |
-| 切除-拉伸1 后（文件状态 29） | 51077.73 |
-
-- 切除轮廓面积实测 **43.38 mm²**，43.38 × 13 = **563.94**，与文件该步切除量一致。
-- 翻转后实际切除 **569.08**（多了 5.14），总体积差 **205 mm³（0.4%）**，仍大于 `REL = 1e-3`。
-- 剩余偏差不在轮廓，而在**两个实体的重叠/摆放**：基体 `z 0…11`，凸台 `y 11…21, z -19…19`，两者在 `y 11…20, z 0…11` 交叠。
-- **倒角1 仍是 0 候选**：它引用 `('end',117,1) + ('side',117,6)/(side,117,4)`（117 = 切除-拉伸1），但重建体里没有 `F7:*` 面（切除没切到基体并生成面，或面被并入已有面），所以现有的面/边求解无解。引用本身已正确读出。
-
-整树重建搜索很慢：`verify` 对每个候选起一次 `solidcraft-cli`，G9KC 用 120 s 预算没跑出匹配；Rust `TIME_BUDGET = 300 s`，Python 可用 `SW2SC_TIME_BUDGET` 调。
+- **面级校验未通过**：手写完整设计（含 `splitflip` 和正确阵列方向）的体积/面积与参考完全一致，
+  `verify.same_shape`（布尔差）通过，但 `verify.same_shape_by_faces` 为 False。
+  最后一次面级 diff 在加入 `splitflip` 之前看到：`阵列(线性)1` 副本里 cut2 侧面/倒角3 等
+  面几何不一致；加入 `splitflip` 后还没有重新跑这张 diff。
+- Rust 插件仍缺少 `splitflip` 移植，所以即使面级问题在 Python 修好，插件侧也还不会采用树。
+- 搜索仍很慢：G9KC 的倒角候选（34 个 × 多个 flip 组合）和阵列后缀会让搜索树变大；
+  插件 `TIME_BUDGET=300 s`，能否在预算内找到正确路径还没验证。
+- 插件端 G9KC 目前仍以 “its solid, with the feature tree in the metadata
+  (the tree's rebuild didn't match the solid)” 导入（属降级结果，不是崩溃）。
 
 ---
 
 ## 4. 常用命令（PWSH7）
 
 ```powershell
-cd 'e:\CT\sw2sc'
+cd 'E:\CT\sw2sc'
 python -m unittest tests.test_features
+python -m unittest tests.test_features tests.test_fillets tests.test_verify_shape
 
 $env:PATH = "$env:USERPROFILE\.cargo\bin;" + $env:PATH
-cd 'e:\CT\sw2sc\plugin'
-cargo test -p sw2sc-core --lib
+cd 'E:\CT\sw2sc\plugin'
+cargo test --release -p sw2sc-core --lib
 pwsh -NoProfile -File build.ps1
 & 'D:\Program Files\SolidCraft\solidcraft-cli.exe' plugin check sw2sc.zip
 ```
 
-注意：
-
-- `cargo` 不在默认 PATH，要加 `%USERPROFILE%\.cargo\bin`。
-- SolidCraft CLI 在本机 `D:\Program Files\SolidCraft\`；插件示例 `CliEvaluator::find()` 只找 `C:\Program Files\...`，跑示例要先设 `SOLIDCRAFT_CLI`。
-- Python 转换：`$env:SW2SC_TIME_BUDGET='120'` 控制重建搜索预算。
-- 推送（本机代理）：
+插件端到端（临时目录，不要把私有样本提交进仓库）：
 
 ```powershell
-git -c http.sslVerify=false -c http.proxy=http://127.0.0.1:26561 push
+# 把 plugin/sw2sc.zip 解到临时目录，加上 G9KC测试座.SLDPRT 和 tests/g9kc.json
+& 'D:\Program Files\SolidCraft\solidcraft-cli.exe' plugin test <临时目录> --json --out <输出目录>
 ```
+
+本机 cadkit-kernel 状态工具（只在本机，不在 sw2sc 仓库）：
+
+```powershell
+# 文件每个特征的保存实体状态：面数、体积、各特征自己的面
+E:\CT\cadkit-kernel\target\fast\examples\state_read.exe 'C:\Users\qishu\Desktop\G9KC测试座.SLDPRT'
+E:\CT\cadkit-kernel\target\fast\examples\state_faces.exe 'C:\Users\qishu\Desktop\G9KC测试座.SLDPRT' '倒角4'
+# 本次为对比面加了本地临时 example：
+# E:\CT\cadkit-kernel\crates\ck-swedit\examples\state_diff.rs
+# 用法：cargo build --profile fast -p ck-swedit --example state_diff，再传入两个特征名
+```
+
+架构与关键文件（与上一版相同）：
+
+| 文件 | 作用 |
+|---|---|
+| `sw2sc/features.py` | 特征/草图/配置读取；`_edge_lines` 的端面 tag 现也认 81（仅保留） |
+| `sw2sc/design.py` | 设计 JSON；本轮加 `fillchamfer`、`splitflip`、阵列拆分特征名展开 |
+| `sw2sc/fillets.py` | 候选边匹配；本轮加 `chamfer_fills`、`chamfer_variants`、merges 回退 |
+| `sw2sc/verify.py` | 候选搜索；本轮加凹边填充、倒角分组 flip、阵列后缀 seed |
+| `plugin/sw2sc-core/src/fillets.rs` | Rust 侧 edge/face 读取、candidates、`chamfer_fills` |
+| `plugin/sw2sc-core/src/design.rs` | Rust 侧设计写入；本轮加 `fillchamfer` |
+| `plugin/sw2sc-core/src/search.rs` | Rust 侧搜索；本轮加凹边倒角填充尝试、阵列后缀 seed |
+| `plugin/sw2sc-core/src/features/read.rs` | 特征读取；`_edge_lines` 端面 kind 81 |
 
 ---
 
 ## 5. 建议的下一步
 
-1. **G9KC 两实体几何**：先对齐 `切除-拉伸1` 的 0.4% 差，看是凸台-拉伸2 的位置/高度，还是基体与凸台的交叠解释不对。
-2. **倒角1**：等 `F7:*` 面在重建体里出现后重跑 `fillets.candidates`；若仍 0，考虑用 refs 的**平面**做几何匹配（面名对不上时按平面找边），但不要恢复“从答案反推”的 solid-evidence 路径（代码注释明确禁用）。
-3. **阵列 seed**：解 `moExtObject_c` 的面引用，替换 `whats` 启发式。
-4. **整树搜索性能**：G9KC/推片二都要几分钟以上；先做候选剪枝或缓存，再谈“重建通过”。
-5. Python 与 Rust 的改动本轮已同步；后续先改 Python 再镜像 Rust。
+1. 先对加入 `splitflip` 后的完整设计重新做面级 diff，找出 `same_shape_by_faces` 仍失败的面；
+   重点看特征拆分后的阵列副本（`倒角3`/`倒角4` 被拆成多个 chamfer，阵列 seed 是否把
+   每个拆分特征都复制了、副本面是否与保存状态一致）。
+2. 把 `chamfer_variants` / `splitflip` 和 pattern 拆分特征名展开移植到 Rust，
+   重建 `plugin/sw2sc.zip`，在临时目录跑 G9KC 插件端到端测试；
+   检查插件按面校验通过后是否采用特征树。
+3. 如果搜索太慢，再优化候选剪枝/顺序；目前优先保证几何和面级校验正确。
+4. Python 与 Rust 之前约定“先改 Python 再镜像 Rust”；本轮最后一项（splitflip）
+   还没有镜像，接手时先补齐。
 
 ---
 
 ## 6. 本轮提交
 
+本轮改动文件：
+
 ```text
-79b95ed Try the other turn of a cut's sketch frame
-0379655 Read sketch text and slanted linear patterns, and Chinese boss names
+sw2sc/design.py
+sw2sc/features.py
+sw2sc/fillets.py
+sw2sc/verify.py
+plugin/sw2sc-core/src/design.rs
+plugin/sw2sc-core/src/features/read.rs
+plugin/sw2sc-core/src/fillets.rs
+plugin/sw2sc-core/src/search.rs
+HANDOFF.md
 ```
 
-工作区干净，已推送 `feature/asm-import`。
+提交信息建议：`Rebuild concave chamfers and slanted patterns, and split one-sided chamfers`

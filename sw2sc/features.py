@@ -858,8 +858,9 @@ def _edge_lines(sw, feats) -> None:
         if own and ((f.kind == "fillet" and all(nm == "CYLINDER" for nm, _fl in own)) or
                     (f.kind == "chamfer" and all(nm == "CONE" for nm, _fl in own))):
             f.round_axes = [[[c * 1000 for c in fl["pvec"]], list(fl["axis"]), fl["radius"] * 1000] for _nm, fl in own]
-    # kind 40 an end; a side is 74 on a boss, 83 on a cut (as read on our own samples)
-    kinds = {"end": (40,), "side": (74, 83)}
+    # kind 40 an end, 81 another end face (a boss or cut's far face as read on G9KC);
+    # a side is 74 on a boss, 83 on a cut
+    kinds = {"end": (40, 81), "side": (74, 83)}
 
     def plane_of(ref):
         for k in kinds.get(ref[0], ()):

@@ -1239,14 +1239,18 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
             false
         }
         "pattern" => {
-            let solid: Vec<&Feature> = sh.order[..i].iter().filter(|x| ["boss", "cut", "hole", "fillet", "chamfer"].contains(&x.kind.as_str())).collect();
-            let last_boss = solid.iter().enumerate().filter(|(_, x)| x.kind == "boss").map(|(k, _)| k).max().unwrap_or(0);
-            let names = |s: &[&Feature]| s.iter().map(|x| x.name.clone()).collect::<Vec<_>>();
-            let sets = [names(&solid[solid.len().saturating_sub(1)..]), names(&solid[(last_boss + 1).min(solid.len())..]), names(&solid[last_boss.min(solid.len())..])];
+            // what it repeats: SolidWorks stores the seed features themselves, not decoded yet;
+            // the file's patterns repeat a run of the features before them, so try each suffix
+            // (see the Python). A suffix may include an earlier pattern.
             let mut whats: Vec<Vec<String>> = Vec::new();
-            for (k, s) in sets.iter().enumerate() {
-                if !s.is_empty() && !sets[..k].contains(s) {
-                    whats.push(s.clone());
+            let seq = &sh.order[..i];
+            let cutting = |k: &str| ["cut", "revcut", "hole", "sweepcut", "surfcut", "deletebody"].contains(&k);
+            let mut starts: Vec<usize> = (0..seq.len()).collect();
+            starts.sort_by_key(|&k| (if cutting(&seq[k].kind) { 0 } else { 1 }, -(k as i64)));
+            for k in starts {
+                let names: Vec<String> = seq[k..].iter().map(|x| x.name.clone()).collect();
+                if !names.is_empty() && !whats.contains(&names) {
+                    whats.push(names);
                 }
             }
             let pt = &f.pattern;
@@ -1537,18 +1541,31 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                 return false;
             }
             let known = picks.known.clone();
-            let cands = fillets::candidates(&d, &f, ctx.feats, ctx.ev, known.as_deref().map(|v| v.as_slice()));
+            let faces = if f.kind == "chamfer" { ctx.body_faces(&d) } else { Vec::new() };
+            let (cands, full) = fillets::candidates_full(&d, &f, ctx.feats, ctx.ev, known.as_deref().map(|v| v.as_slice()));
             for (edges, amaps) in cands.into_iter().take(MAX_FILLET_CHOICES) {
                 let amaps = Rc::new(amaps);
                 for flip in flips_for(&f, 1e-6) {
                     let mut p2 = picks.with(&f.name, edges_value(&edges)).with(&format!("flip:{}", f.name), json!(flip));
                     p2.known = Some(amaps.clone());
                     let (_d, r) = ctx.prefix(choices, &p2, &f.name);
-                    if !ok_at(ctx, sh, &r, i) || !sh.reachable(rf.as_ref(), r.as_ref().unwrap(), i) {
-                        continue;
+                    if ok_at(ctx, sh, &r, i) && sh.reachable(rf.as_ref(), r.as_ref().unwrap(), i) {
+                        if step(ctx, sh, i + 1, choices, &p2, r.unwrap().volume, sink) {
+                            return true;
+                        }
                     }
-                    if step(ctx, sh, i + 1, choices, &p2, r.unwrap().volume, sink) {
-                        return true;
+                    if f.kind == "chamfer" {
+                        // a concave-edge chamfer adds material, which SolidCraft's chamfer cannot
+                        // make: try the same edge set as an extruded fill (see the Python)
+                        if let Some(fill) = fillets::chamfer_fills(&d, &f, &edges, flip, &faces, &full) {
+                            let p3 = p2.with(&format!("fillchamfer:{}", f.name), fill);
+                            let (_d3, r3) = ctx.prefix(choices, &p3, &f.name);
+                            if ok_at(ctx, sh, &r3, i) && sh.reachable(rf.as_ref(), r3.as_ref().unwrap(), i) {
+                                if step(ctx, sh, i + 1, choices, &p3, r3.unwrap().volume, sink) {
+                                    return true;
+                                }
+                            }
+                        }
                     }
                 }
             }

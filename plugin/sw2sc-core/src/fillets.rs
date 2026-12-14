@@ -10,7 +10,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
 use regex::Regex;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::features::{Edge, FaceRef, Feature};
 use crate::verify::Evaluator;
@@ -70,12 +70,11 @@ pub fn faces(name: &str) -> Option<ScPair> {
 
 /// Every edge of the design's bodies: (faces, mid point, name).
 pub fn body_edges(design: &Value, ev: &mut dyn Evaluator) -> Option<Vec<ScEdge>> {
-    body_edges_raw(design, ev).map(|x| x.0)
+    body_edges_full(design, ev).map(|x| x.0)
 }
 
-/// The same, and every edge as (mid point, name), those whose faces aren't read too (a hole's
-/// bore); see the Python.
-pub fn body_edges_raw(design: &Value, ev: &mut dyn Evaluator) -> Option<(Vec<ScEdge>, Vec<(Value, String)>)> {
+/// Every edge as the host gives it (records with start, end, mid, name), for the chamfer fills.
+pub fn body_edges_full(design: &Value, ev: &mut dyn Evaluator) -> Option<(Vec<ScEdge>, Vec<(Value, String)>, Vec<Value>)> {
     let all = ev.edges(design)?;
     let mut out = Vec::new();
     let mut raw = Vec::new();
@@ -88,7 +87,13 @@ pub fn body_edges_raw(design: &Value, ev: &mut dyn Evaluator) -> Option<(Vec<ScE
             out.push((fc, e["mid"].clone(), name.to_string()));
         }
     }
-    Some((out, raw))
+    Some((out, raw, all.as_array()?.clone()))
+}
+
+/// The same, and every edge as (mid point, name), those whose faces aren't read too (a hole's
+/// bore); see the Python.
+pub fn body_edges_raw(design: &Value, ev: &mut dyn Evaluator) -> Option<(Vec<ScEdge>, Vec<(Value, String)>)> {
+    body_edges_full(design, ev).map(|x| (x.0, x.1))
 }
 
 /// Every face of the design's bodies as `model.faces` gives it.
@@ -328,9 +333,14 @@ pub fn solve(
 /// The edge sets the fillet could round in the design `prefix` (everything before it), each with
 /// the assignments that reach it. Smooth edges (an arc running on from a line) are left out.
 pub fn candidates(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut dyn Evaluator, known: Option<&[Amap]>) -> Vec<Solution> {
-    let Some((every, raw)) = body_edges_raw(prefix, ev) else { return vec![] };
+    candidates_full(prefix, fillet, feats, ev, known).0
+}
+
+/// The same and the host's edge records, for the chamfer fills (see the Python `chamfer_fills`).
+pub fn candidates_full(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut dyn Evaluator, known: Option<&[Amap]>) -> (Vec<Solution>, Vec<Value>) {
+    let Some((every, raw, full)) = body_edges_full(prefix, ev) else { return (vec![], vec![]) };
     if every.is_empty() {
-        return vec![];
+        return (vec![], full);
     }
     let smooth = smooth_pairs(prefix);
     let sc: Vec<ScEdge> = every
@@ -401,7 +411,7 @@ pub fn candidates(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut 
             let key = names(&got);
             out.retain(|o| names(&o.0) != key);
             out.insert(0, (got, vec![]));
-            return out;
+            return (out, full);
         }
     }
     // the edges on the lines the face tags give (the sharp edges it rounds), tried first
@@ -424,7 +434,216 @@ pub fn candidates(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut 
             out.insert(0, (got, vec![]));
         }
     }
-    out
+    if out.is_empty() && !fillet.edges.is_empty() {
+        // A referenced side face can be merged into an earlier feature's face in the rebuild
+        // (SolidWorks keeps them apart, SolidCraft unites coplanar ones), so its name is gone.
+        // Find the edge geometrically: the face that is present (usually the feature's end face)
+        // with any side face, then try the combinations (see the Python).
+        let mut have: HashSet<(&'static str, i64)> = HashSet::new();
+        for (fc, _, _) in &sc {
+            have.insert((fc.0 .0, fc.0 .1));
+            have.insert((fc.1 .0, fc.1 .1));
+        }
+        let design_id2 = &design_id;
+        let known = |r: &FaceRef| -> Option<i64> {
+            design_id2.get(&r.fid).copied().filter(|d| have.contains(&(r.kind(), *d)))
+        };
+        let mut pools: Vec<Vec<(Value, String)>> = Vec::new();
+        let mut possible = true;
+        for (a, b) in &fillet.edges {
+            let (ka, kb) = (known(a), known(b));
+            let mut got: Vec<(Value, String)> = Vec::new();
+            for (fc, mid, name) in &sc {
+                for (f1, f2) in [(&fc.0, &fc.1), (&fc.1, &fc.0)] {
+                    let ok1 = match ka {
+                        Some(d) => f1.1 == d && f1.0 == a.kind(),
+                        None => a.side && f1.0 == "side",
+                    };
+                    let ok2 = match kb {
+                        Some(d) => f2.1 == d && f2.0 == b.kind(),
+                        None => b.side && f2.0 == "side",
+                    };
+                    if ok1 && ok2 {
+                        got.push((mid.clone(), name.clone()));
+                    }
+                }
+            }
+            if got.is_empty() {
+                possible = false;
+                break;
+            }
+            pools.push(got);
+        }
+        if possible && !pools.is_empty() {
+            fn combine(
+                i: usize, pools: &[Vec<(Value, String)>], chosen: &mut Vec<(Value, String)>,
+                seen: &mut HashSet<String>, out: &mut Vec<Solution>,
+            ) {
+                if i == pools.len() {
+                    out.push((chosen.clone(), vec![]));
+                    return;
+                }
+                for (mid, name) in &pools[i] {
+                    if seen.contains(name) {
+                        continue;
+                    }
+                    chosen.push((mid.clone(), name.clone()));
+                    seen.insert(name.clone());
+                    combine(i + 1, pools, chosen, seen, out);
+                    seen.remove(name);
+                    chosen.pop();
+                    if out.len() >= MAX_SOLUTIONS {
+                        return;
+                    }
+                }
+            }
+            combine(0, &pools, &mut Vec::new(), &mut HashSet::new(), &mut out);
+        }
+    }
+    (out, full)
+}
+
+/// The extruded fills an added-material (concave-edge) chamfer makes, for one candidate edge
+/// set (port of the Python `chamfer_fills`). SolidCraft's chamfer only cuts; the wedge SolidWorks
+/// adds on a concave edge is written as a boss triangle extruded along the edge.
+pub fn chamfer_fills(
+    _prefix: &Value, fillet: &Feature, edges: &[(Value, String)], flip: bool, faces: &[Value], full: &[Value],
+) -> Option<Value> {
+    if fillet.kind != "chamfer" {
+        return None;
+    }
+    let d1 = fillet.radius_mm?;
+    let d2 = match (fillet.chamfer_mm2, fillet.chamfer_deg) {
+        (Some(x), _) => x,
+        (None, Some(a)) => d1 * a.to_radians().tan(),
+        _ => d1,
+    };
+    if !(d1 > 0.0) || !(d2 > 0.0) {
+        return None;
+    }
+    let v3 = |v: &Value| -> [f64; 3] { [0, 1, 2].map(|k| v.get(k).and_then(Value::as_f64).unwrap_or(0.0)) };
+    let sub = |a: [f64; 3], b: [f64; 3]| -> [f64; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] };
+    let dot = |a: [f64; 3], b: [f64; 3]| -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] };
+    let cross = |a: [f64; 3], b: [f64; 3]| -> [f64; 3] {
+        [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    };
+    let unit = |a: [f64; 3]| -> Option<[f64; 3]> {
+        let n = dot(a, a).sqrt();
+        if n > 1e-12 { Some(a.map(|x| x / n)) } else { None }
+    };
+    let mut by_name: HashMap<&str, Vec<&Value>> = HashMap::new();
+    for face in faces {
+        if let Some(n) = face.get("name").and_then(Value::as_str) {
+            by_name.entry(n).or_default().push(face);
+        }
+    }
+    let mut groups: Vec<(String, Value)> = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    for (mid_v, name) in edges {
+        let parts = split(name);
+        if parts.len() != 2 {
+            continue;
+        }
+        let mid = v3(mid_v);
+        let mk = (name.clone(), format!("{:.6},{:.6},{:.6}", mid[0], mid[1], mid[2]));
+        if !seen.insert(mk) {
+            continue;
+        }
+        let fa = by_name
+            .get(parts[0].as_str())
+            .and_then(|v| v.iter().find(|f| f.get("plane_normal").is_some_and(|n| !n.is_null())))
+            .copied()?;
+        let fb = by_name
+            .get(parts[1].as_str())
+            .and_then(|v| v.iter().find(|f| f.get("plane_normal").is_some_and(|n| !n.is_null())))
+            .copied()?;
+        let mut rec: Option<&Value> = None;
+        let mut best = f64::INFINITY;
+        for r in full {
+            if r.get("name").and_then(Value::as_str) != Some(name.as_str()) {
+                continue;
+            }
+            if r["start"].is_null() || r["end"].is_null() {
+                continue;
+            }
+            let m = v3(&r["mid"]);
+            let d = (0..3).map(|k| (m[k] - mid[k]).powi(2)).sum::<f64>();
+            if d < best {
+                best = d;
+                rec = Some(r);
+            }
+        }
+        let rec = rec?;
+        let mut e = unit(sub(v3(&rec["end"]), v3(&rec["start"])))?;
+        let big = (0..3).max_by(|&a, &b| e[a].abs().partial_cmp(&e[b].abs()).unwrap_or(std::cmp::Ordering::Equal)).unwrap_or(0);
+        if e[big] < 0.0 {
+            e = e.map(|x| -x);
+        }
+        let n_a = unit(v3(&fa["plane_normal"]))?;
+        let n_b = unit(v3(&fb["plane_normal"]))?;
+        let mut v_a = unit(cross(n_a, e))?;
+        let mut v_b = unit(cross(n_b, e))?;
+        if dot(v_a, sub(v3(&fa["centroid"]), mid)) < 0.0 {
+            v_a = v_a.map(|x| -x);
+        }
+        if dot(v_b, sub(v3(&fb["centroid"]), mid)) < 0.0 {
+            v_b = v_b.map(|x| -x);
+        }
+        if dot(v_a, n_b) <= 1e-6 || dot(v_b, n_a) <= 1e-6 {
+            return None;
+        }
+        let (da, db) = if flip { (d2, d1) } else { (d1, d2) };
+        let pa = [mid[0] + da * v_a[0], mid[1] + da * v_a[1], mid[2] + da * v_a[2]];
+        let pb = [mid[0] + db * v_b[0], mid[1] + db * v_b[1], mid[2] + db * v_b[2]];
+        let mut ts: Vec<f64> = Vec::new();
+        for r in full {
+            if r["start"].is_null() || r["end"].is_null() {
+                continue;
+            }
+            let rp = split(r.get("name").and_then(Value::as_str).unwrap_or(""));
+            if rp.contains(&parts[0]) || rp.contains(&parts[1]) {
+                ts.push(dot(v3(&r["start"]), e));
+                ts.push(dot(v3(&r["end"]), e));
+            }
+        }
+        if ts.is_empty() {
+            return None;
+        }
+        let tmin = ts.iter().copied().fold(f64::INFINITY, f64::min);
+        let tmax = ts.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        if tmax - tmin <= 1e-9 {
+            return None;
+        }
+        let axis = if e[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+        let x = unit(sub(axis, e.map(|x| x * dot(axis, e))))?;
+        let y = cross(e, x);
+        let origin = e.map(|x| x * tmin);
+        let mut tri = [mid, pa, pb].map(|p| {
+            let w = sub(p, origin);
+            [dot(w, x), dot(w, y)]
+        });
+        let area2 = (tri[1][0] - tri[0][0]) * (tri[2][1] - tri[0][1])
+            - (tri[2][0] - tri[0][0]) * (tri[1][1] - tri[0][1]);
+        if area2.abs() <= 1e-9 {
+            return None;
+        }
+        if area2 < 0.0 {
+            tri.swap(1, 2);
+        }
+        let key = format!("{:.9?}|{:.9}|{:.9}", e, tmin, tmax);
+        if let Some((_, g)) = groups.iter_mut().find(|(k, _)| *k == key) {
+            if let Some(a) = g["triangles"].as_array_mut() {
+                a.push(json!(tri));
+            }
+        } else {
+            groups.push((key, json!({"triangles": [tri], "origin": origin, "x_dir": x, "y_dir": y,
+                                         "distance": tmax - tmin})));
+        }
+    }
+    if groups.is_empty() {
+        return None;
+    }
+    Some(json!({"groups": groups.into_iter().map(|(_, g)| g).collect::<Vec<_>>()}))
 }
 
 fn key2(a: &str, b: &str) -> (String, String) {

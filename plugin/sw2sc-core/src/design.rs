@@ -1612,31 +1612,75 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 first = false;
             }
             "fillet" | "chamfer" => {
-                let Some(picked) = pick(&f.name).and_then(Value::as_array) else {
-                    return pending(name, feats, planes, choices, constraints, &selected, &face_of, out, nid, &feats[fi].name.clone());
-                };
-                // an edge two SolidWorks faces share: once (the last of each name, in first order)
-                let mut once: IndexMap<String, Value> = IndexMap::new();
-                for e in picked {
-                    once.insert(e[1].as_str().unwrap_or("").to_string(), e[0].clone());
-                }
-                let mut g = json!({"id": nid, "name": f.name, "type": f.kind, "suppressed": false,
-                                   "edges": once.values().cloned().collect::<Vec<_>>(), "edge_names": once.keys().cloned().collect::<Vec<_>>()});
-                if f.kind == "fillet" {
-                    g["tangent_chain"] = json!(false);
-                    g["radius"] = json!(repr(round(f.radius_mm.unwrap_or(0.0), 9)));
+                // a chamfer on a concave edge adds material: written as the extruded fill(s) the
+                // fillets module works out (`fillchamfer:<name>`), see the Python
+                let fill = if f.kind == "chamfer" { pick(&format!("fillchamfer:{}", f.name)) } else { None };
+                let groups: Vec<Value> = fill.and_then(|v| v.get("groups")).and_then(Value::as_array).cloned().unwrap_or_default();
+                if !groups.is_empty() {
+                    for (gi, grp) in groups.iter().enumerate() {
+                        let mut pts: Vec<Value> = vec![json!({"fixed": true, "id": "origin", "pos": [0.0, 0.0]})];
+                        let mut curves: Vec<Value> = Vec::new();
+                        let mut loops: Vec<Vec<String>> = Vec::new();
+                        for tri in grp["triangles"].as_array().cloned().unwrap_or_default() {
+                            let mut idx: Vec<usize> = Vec::new();
+                            let uv = tri.as_array().cloned().unwrap_or_default();
+                            for k in 0..3 {
+                                idx.push(pts.len());
+                                let p = uv.get(k).cloned().unwrap_or(json!([0.0, 0.0]));
+                                pts.push(json!({"fixed": false, "id": format!("p{}", pts.len()), "pos": p}));
+                            }
+                            let n0 = curves.len();
+                            for k in 0..3 {
+                                curves.push(json!({"a": idx[k], "b": idx[(k + 1) % 3], "construction": false,
+                                                   "id": format!("l{}", n0 + k + 1), "type": "line"}));
+                            }
+                            loops.push((0..3).map(|k| format!("l{}", n0 + k + 1)).collect());
+                        }
+                        let plane = &grp["plane"];
+                        let plane = if plane.is_object() { plane.clone() } else {
+                            json!({"origin": grp["origin"], "x_dir": grp["x_dir"], "y_dir": grp["y_dir"]})
+                        };
+                        out.push(json!({"id": nid, "name": format!("{} fill", f.name), "plane": {"type": "custom", "plane": plane},
+                                        "suppressed": false, "type": "sketch",
+                                        "sketch": {"constraints": [], "curves": curves, "points": pts,
+                                                   "counters": {"a": 0, "c": 0, "k": 0, "l": curves.len()}}}));
+                        nid += 1;
+                        let nm = if groups.len() == 1 { f.name.clone() } else { format!("{} ({})", f.name, gi + 1) };
+                        out.push(json!({"id": nid, "name": nm, "type": "extrude", "sketch": nid - 1,
+                                        "suppressed": false, "operation": "join",
+                                        "profiles": {"type": "curves", "loops": loops},
+                                        "extent": {"convention": "total_distance", "direction": "positive",
+                                                   "distance": repr(round(grp["distance"].as_f64().unwrap_or(0.0), 9))}}));
+                        nid += 1;
+                    }
+                    nid -= 1;
                 } else {
-                    g["distance"] = json!(repr(round(f.radius_mm.unwrap_or(0.0), 9)));
-                    if let Some(d2) = f.chamfer_mm2 {
-                        g["distance2"] = json!(repr(round(d2, 9)));
-                    } else if let Some(a) = f.chamfer_deg.filter(|a| (a - 45.0).abs() > 1e-9) {
-                        g["angle"] = json!(format!("{} deg", repr(round(a, 9))));
+                    let Some(picked) = pick(&f.name).and_then(Value::as_array) else {
+                        return pending(name, feats, planes, choices, constraints, &selected, &face_of, out, nid, &feats[fi].name.clone());
+                    };
+                    // an edge two SolidWorks faces share: once (the last of each name, in first order)
+                    let mut once: IndexMap<String, Value> = IndexMap::new();
+                    for e in picked {
+                        once.insert(e[1].as_str().unwrap_or("").to_string(), e[0].clone());
                     }
-                    if pick(&format!("flip:{}", f.name)).and_then(Value::as_bool).unwrap_or(false) {
-                        g["flip"] = json!(true);
+                    let mut g = json!({"id": nid, "name": f.name, "type": f.kind, "suppressed": false,
+                                       "edges": once.values().cloned().collect::<Vec<_>>(), "edge_names": once.keys().cloned().collect::<Vec<_>>()});
+                    if f.kind == "fillet" {
+                        g["tangent_chain"] = json!(false);
+                        g["radius"] = json!(repr(round(f.radius_mm.unwrap_or(0.0), 9)));
+                    } else {
+                        g["distance"] = json!(repr(round(f.radius_mm.unwrap_or(0.0), 9)));
+                        if let Some(d2) = f.chamfer_mm2 {
+                            g["distance2"] = json!(repr(round(d2, 9)));
+                        } else if let Some(a) = f.chamfer_deg.filter(|a| (a - 45.0).abs() > 1e-9) {
+                            g["angle"] = json!(format!("{} deg", repr(round(a, 9))));
+                        }
+                        if pick(&format!("flip:{}", f.name)).and_then(Value::as_bool).unwrap_or(false) {
+                            g["flip"] = json!(true);
+                        }
                     }
+                    out.push(g);
                 }
-                out.push(g);
             }
             "draft" | "moveface" => {
                 // its faces (a draft's neutral plane and pull) are found in the design so far (search)

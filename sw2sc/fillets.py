@@ -11,6 +11,7 @@ own solid picks between them.
 """
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import os
@@ -79,9 +80,14 @@ def body_faces(design: dict, cli: str, tmp: str) -> list | None:
     return [face for r in (res if isinstance(res, list) else []) for face in r.get("faces", [])]
 
 
-def body_edges(design: dict, cli: str, tmp: str, raw: list | None = None) -> list | None:
+_LAST_EDGES: dict = {}
+
+
+def body_edges(design: dict, cli: str, tmp: str, raw: list | None = None,
+               full: list | None = None) -> list | None:
     """Every edge of the design's bodies: (faces, mid point, name). `raw` gets every edge as
-    (mid point, name), those whose faces aren't read too (a hole's bore, `F4:bore:side:2`)."""
+    (mid point, name), those whose faces aren't read too (a hole's bore, `F4:bore:side:2`).
+    `full` gets the host's record of each edge (start, end, mid, name) for the chamfer fills."""
     from .verify import past_deadline
     if past_deadline():
         return None
@@ -108,8 +114,13 @@ def body_edges(design: dict, cli: str, tmp: str, raw: list | None = None) -> lis
     edges = []
     for r in res if isinstance(res, list) else []:
         for e in r.get("edges", []):
-            if raw is not None and e.get("mid") is not None:
+            if e.get("mid") is None:
+                continue
+            if raw is not None:
                 raw.append((e["mid"], e.get("name")))
+            if full is not None:
+                full.append({"name": e.get("name"), "mid": e["mid"],
+                             "start": e.get("start"), "end": e.get("end")})
             fc = _faces(e.get("name"))
             if fc:
                 edges.append((fc, e["mid"], e["name"]))
@@ -272,7 +283,10 @@ def candidates(prefix: dict, fillet, feats: list, cli: str, tmp: str, known: lis
     it), each with the assignments of SolidWorks faces that reach it. Smooth edges (an arc running on
     from a line) are no fillet's: they are left out."""
     raw: list = []
-    sc = body_edges(prefix, cli, tmp, raw)
+    full: list = []
+    sc = body_edges(prefix, cli, tmp, raw, full)
+    _LAST_EDGES.clear()
+    _LAST_EDGES.update(key=json.dumps(prefix, sort_keys=True), edges=full)
     if not sc:
         return []
     every = sc
@@ -289,6 +303,50 @@ def candidates(prefix: dict, fillet, feats: list, cli: str, tmp: str, known: lis
             curves[f["id"]] = [c["id"] for c in sk["sketch"]["curves"] if not c.get("construction")]
     blends = {f["id"]: f["edge_names"] for f in prefix["features"] if f.get("type") == "fillet"}
     out = solve(fillet.edges, sc, design_id, curves, known, blends, fillet.edge_ends, every)
+    if not out and fillet.edges:
+        # A referenced side face can be merged into an earlier feature's face in the rebuild
+        # (SolidWorks keeps them apart, SolidCraft unites coplanar ones), so its name is gone.
+        # Find the edge geometrically: the face that is present (usually the feature's end face)
+        # with any side face, then try the combinations.
+        has = set()
+        for fc, _m, _n in sc:
+            for face in fc:
+                has.add((face[0], face[1]))
+        pools = []
+        for a, b in fillet.edges:
+            def match(ref, face):
+                d = design_id.get(ref[1])
+                return d is not None and face[1] == d and face[0] == ref[0]
+            def known(ref):
+                d = design_id.get(ref[1])
+                return d is not None and (ref[0], d) in has
+            got = []
+            for fc, mid, name in sc:
+                for f1, f2 in ((fc[0], fc[1]), (fc[1], fc[0])):
+                    ok1 = match(a, f1) if known(a) else (not known(a) and a[0] == "side" and f1[0] == "side")
+                    ok2 = match(b, f2) if known(b) else (not known(b) and b[0] == "side" and f2[0] == "side")
+                    if ok1 and ok2 and (a[0] != "side" or f1[0] == "side") and (b[0] != "side" or f2[0] == "side"):
+                        got.append((mid, name))
+            if not got:
+                pools = []
+                break
+            pools.append(got)
+        if pools:
+            def combine(i, chosen, seen_names):
+                if i == len(pools):
+                    out.append((list(chosen), []))
+                    return
+                for mid, name in pools[i]:
+                    if name in seen_names:
+                        continue
+                    chosen.append((mid, name))
+                    seen_names.add(name)
+                    combine(i + 1, chosen, seen_names)
+                    seen_names.discard(name)
+                    chosen.pop()
+                    if len(out) >= MAX_SOLUTIONS:
+                        return
+            combine(0, [], set())
     def off_axis(m, p, d):
         w = [m[k] - p[k] for k in range(3)]
         t = sum(w[k] * d[k] for k in range(3))
@@ -333,6 +391,168 @@ def candidates(prefix: dict, fillet, feats: list, cli: str, tmp: str, known: lis
             tagged = (got, [])
             out = [tagged] + [o for o in out if sorted(n for _m, n in o[0]) != sorted(n for _m, n in got)]
     return out
+
+
+def _vsub(a, b):
+    return [a[k] - b[k] for k in range(3)]
+
+
+def _vdot(a, b):
+    return sum(a[k] * b[k] for k in range(3))
+
+
+def _vcross(a, b):
+    return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+
+
+def _vunit(a):
+    n = math.sqrt(_vdot(a, a))
+    return [a[k] / n for k in range(3)] if n > 1e-12 else None
+
+
+def chamfer_fills(prefix: dict, fillet, edges: list, flip: bool, cli: str, tmp: str,
+                  faces: list | None = None) -> dict | None:
+    """The extruded fills an added-material (concave-edge) chamfer makes, for one candidate edge
+    set. SolidWorks chamfers a concave edge by adding the wedge between the two faces and the
+    bevel plane; SolidCraft's chamfer only cuts, so that wedge is written as a boss triangle
+    extruded along the edge (`fillchamfer:<name>` read by design.design). None when an edge is
+    not concave, its faces are not flat, or its bevel does not fit."""
+    if fillet.kind != "chamfer":
+        return None
+    d1 = fillet.radius_mm
+    if fillet.chamfer_mm2 is not None:
+        d2 = fillet.chamfer_mm2
+    elif fillet.chamfer_deg is not None:
+        d2 = d1 * math.tan(math.radians(fillet.chamfer_deg))
+    else:
+        d2 = d1
+    if not d1 or not d2 or d1 <= 0 or d2 <= 0:
+        return None
+    key = json.dumps(prefix, sort_keys=True)
+    full = _LAST_EDGES.get("edges") if _LAST_EDGES.get("key") == key else None
+    if full is None:
+        full = []
+        if body_edges(prefix, cli, tmp, None, full) is None:
+            return None
+    if faces is None:
+        faces = body_faces(prefix, cli, tmp) or []
+    by_name: dict = {}
+    for face in faces:
+        by_name.setdefault(face.get("name"), []).append(face)
+    groups: dict = {}
+    seen: set = set()
+    for mid, name in edges:
+        parts = _split(name)
+        if len(parts) != 2 or (name, tuple(round(c, 6) for c in mid)) in seen:
+            continue
+        seen.add((name, tuple(round(c, 6) for c in mid)))
+        fa = next((f for f in by_name.get(parts[0], []) if f.get("plane_normal")), None)
+        fb = next((f for f in by_name.get(parts[1], []) if f.get("plane_normal")), None)
+        if fa is None or fb is None:
+            return None
+        rec = None
+        for r in full:
+            if r.get("name") != name or r.get("start") is None or r.get("end") is None:
+                continue
+            if rec is None or sum((r["mid"][k] - mid[k]) ** 2 for k in range(3)) < \
+                    sum((rec["mid"][k] - mid[k]) ** 2 for k in range(3)):
+                rec = r
+        if rec is None:
+            return None
+        e = _vunit(_vsub(rec["end"], rec["start"]))
+        if e is None:
+            return None
+        # one direction along the edge for every triangle in the sketch
+        big = max(range(3), key=lambda k: abs(e[k]))
+        if e[big] < 0:
+            e = [-x for x in e]
+        nA = _vunit(fa["plane_normal"])
+        nB = _vunit(fb["plane_normal"])
+        if nA is None or nB is None:
+            return None
+        vA = _vunit(_vcross(nA, e))
+        vB = _vunit(_vcross(nB, e))
+        if vA is None or vB is None:
+            return None
+        if _vdot(vA, _vsub(fa["centroid"], mid)) < 0:
+            vA = [-x for x in vA]
+        if _vdot(vB, _vsub(fb["centroid"], mid)) < 0:
+            vB = [-x for x in vB]
+        # a concave edge: each face's inward direction goes along the other's outward normal
+        if _vdot(vA, nB) <= 1e-6 or _vdot(vB, nA) <= 1e-6:
+            return None
+        dA, dB = (d2, d1) if flip else (d1, d2)
+        pA = [mid[k] + dA * vA[k] for k in range(3)]
+        pB = [mid[k] + dB * vB[k] for k in range(3)]
+        ts = []
+        for r in full:
+            if r.get("start") is None or r.get("end") is None:
+                continue
+            rp = _split(r.get("name") or "")
+            if parts[0] in rp or parts[1] in rp:
+                ts.append(_vdot(r["start"], e))
+                ts.append(_vdot(r["end"], e))
+        if not ts:
+            return None
+        tmin, tmax = min(ts), max(ts)
+        if tmax - tmin <= 1e-9:
+            return None
+        axis = (1.0, 0.0, 0.0) if abs(e[0]) < 0.9 else (0.0, 1.0, 0.0)
+        x = _vunit(_vsub(axis, [e[k] * _vdot(axis, e) for k in range(3)]))
+        if x is None:
+            return None
+        y = _vcross(e, x)
+        origin = [tmin * e[k] for k in range(3)]
+        tri = [[_vdot(_vsub(p, origin), x), _vdot(_vsub(p, origin), y)] for p in (mid, pA, pB)]
+        area2 = (tri[1][0] - tri[0][0]) * (tri[2][1] - tri[0][1]) - \
+                (tri[2][0] - tri[0][0]) * (tri[1][1] - tri[0][1])
+        if abs(area2) <= 1e-9:
+            return None
+        if area2 < 0:
+            tri = [tri[0], tri[2], tri[1]]
+        gk = (tuple(round(c, 9) for c in e), round(tmin, 9), round(tmax, 9))
+        if gk not in groups:
+            groups[gk] = {"triangles": [], "origin": origin, "x_dir": x, "y_dir": y,
+                          "distance": tmax - tmin}
+        groups[gk]["triangles"].append(tri)
+    if not groups:
+        return None
+    return {"groups": list(groups.values())}
+
+
+def chamfer_variants(edges: list, faces: list) -> list | None:
+    """The edge groups a one-sided chamfer can be cut in: SolidCraft picks the distance's
+    reference face per edge by the face normal, so edges whose side faces point different ways
+    need their own `flip`. Group the edges by the sign of the side face's model Z normal and
+    return every flip assignment (a list of [(edges, flip), ...]), preferred ones first."""
+    by_name: dict = {}
+    for face in faces or []:
+        if face.get("name"):
+            by_name.setdefault(face["name"], face)
+    groups = {"pos": [], "neg": [], "zero": []}
+    for mid, name in edges:
+        parts = _split(name)
+        fc = _faces(name)
+        if len(parts) != 2 or not fc:
+            return None
+        if fc[0][0] == "side":
+            side = parts[0]
+        elif fc[1][0] == "side":
+            side = parts[1]
+        else:
+            return None
+        face = by_name.get(side)
+        if not face or not face.get("plane_normal"):
+            return None
+        nz = face["plane_normal"][2]
+        key = "pos" if nz > 1e-6 else "neg" if nz < -1e-6 else "zero"
+        groups[key].append((mid, name))
+    present = [k for k in ("pos", "neg", "zero") if groups[k]]
+    if not present:
+        return None
+    pref = {"pos": [False, True], "neg": [True, False], "zero": [True, False]}
+    return [[(groups[k], flip) for k, flip in zip(present, combo)]
+            for combo in itertools.product(*(pref[k] for k in present))]
 
 
 def _smooth_pairs(design: dict) -> set:

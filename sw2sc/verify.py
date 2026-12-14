@@ -1260,10 +1260,16 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             return
         if f.kind == "pattern":
             from . import fillets as _fl
-            solid = [x for x in order[:i] if x.kind in ("boss", "cut", "hole", "fillet", "chamfer")]
-            last_boss = max((k for k, x in enumerate(solid) if x.kind == "boss"), default=0)
-            sets = [[x.name for x in solid[-1:]], [x.name for x in solid[last_boss + 1:]], [x.name for x in solid[last_boss:]]]
-            whats = [tuple(s) for k, s in enumerate(sets) if s and s not in sets[:k]]
+            # what it repeats: SolidWorks stores the seed features themselves, not decoded yet;
+            # the file's patterns repeat a run of the features before them, so try each suffix
+            # (this includes the old guesses: the last feature, and the features from/after the
+            # last boss). A suffix may include an earlier pattern (patterned patterns exist).
+            seq = order[:i]
+            # cuts first (a seed usually starts at the cut the pattern repeats), then the rest;
+            # within each, the shortest suffix first
+            cutting = ("cut", "revcut", "hole", "sweepcut", "surfcut", "deletebody")
+            starts = sorted(range(len(seq)), key=lambda k: (0 if seq[k].kind in cutting else 1, -k))
+            whats = [tuple(x.name for x in seq[k:]) for k in starts]
             pt = f.pattern
             pats = []
             if pt["kind"] == "linear":
@@ -1450,13 +1456,33 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
         if d.pop("pending", None) != f.name:
             return
         flips = [False, True] if f.kind == "chamfer" and (f.chamfer_mm2 is not None or abs(f.chamfer_deg - 45) > 1e-6) else [False]
+        fill_faces = _body_faces(cli, d, tmp) if f.kind == "chamfer" else None
+        asymmetric = len(flips) > 1
         for edges, amaps in fillets.candidates(d, f, feats, cli, tmp, picked.get(""))[:MAX_FILLET_CHOICES]:
-            for flip in flips:
-                p2 = dict(picked, **{f.name: edges, "": amaps, "flip:" + f.name: flip})
+            # SolidCraft picks a one-sided chamfer's reference face per edge from the face
+            # normal; edges facing different ways need their own flip, so split them into
+            # normal-sign groups and try each flip assignment (preferred ones first).
+            variants = fillets.chamfer_variants(edges, fill_faces or []) if asymmetric else None
+            if not variants:
+                variants = [[(edges, fl)] for fl in flips]
+            for groups in variants:
+                only = groups[0][1] if len(groups) == 1 else None
+                p2 = dict(picked, **{f.name: edges, "": amaps,
+                                     "flip:" + f.name: (only if only is not None else groups[0][1])})
+                if asymmetric:
+                    p2["splitflip:" + f.name] = groups
                 _d, r = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
-                if not ok(r, i) or not reachable(r, i):
-                    continue
-                yield from step(i + 1, choices, p2, r["volume"])
+                if ok(r, i) and reachable(r, i):
+                    yield from step(i + 1, choices, p2, r["volume"])
+                if f.kind == "chamfer" and only is not None:
+                    # a concave-edge chamfer adds material, which SolidCraft's chamfer cannot
+                    # make: try the same edge set as an extruded fill
+                    fill = fillets.chamfer_fills(d, f, edges, only, cli, tmp, fill_faces)
+                    if fill:
+                        p3 = dict(p2, **{"fillchamfer:" + f.name: fill})
+                        _d3, r3 = _prefix(name, feats, choices, planes, constraints, p3, f.name, cli, tmp)
+                        if ok(r3, i) and reachable(r3, i):
+                            yield from step(i + 1, choices, p3, r3["volume"])
 
     yield from step(0, choices, {}, None)
 
