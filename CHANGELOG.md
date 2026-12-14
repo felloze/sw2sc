@@ -104,6 +104,11 @@ Each release has a survey log in `logs/survey-<version>.md`.
   `draft`/`moveface` as TBD in `features/read.rs` after the honesty revert. `ISSUES.md` and
   `ROADMAP.md` treat F-046 as in progress until the two paths agree; the NIST CTC03/05 failures are
   rebuild/search work, not proof of a reader fix.
+- Rebuild search now prunes by the content of the partial build, not only by its sketch planes:
+  the choices and picked faces of features already built, the planes of their sketches and the
+  relaxation/constraint pass all form the key. A partial build that stopped once is skipped when a
+  later branch reaches the same state, in Python and Rust. Synthetic prefix-state tests were added
+  in both languages; the real timeout set is not present here, so no speed claim is made.
 - Referenced subassembly files are read for their metadata and then dropped from the cache rather
   than held, so a tree costs memory only for its parts; `definitions_read` counts every definition,
   as Python's does. A file that opens but will not parse now drops its bytes too instead of keeping

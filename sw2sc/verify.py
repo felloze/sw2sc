@@ -584,6 +584,7 @@ def _search(name, feats, extr, revs, sk_list, options, rev_opts, path, cli, ref,
     directions); the first design whose rebuild matches `ref`, or None."""
     tries = 0
     done = set()
+    dead = set()  # partial builds that stopped with the same choices before this pass
     # plane sets whose sequence stopped short: (arc and revolve choices, the planes of the
     # sketches before the feature it got stuck at). What is built up to there depends only on
     # those, so a later set with the same planes for them stops there too and is skipped
@@ -643,7 +644,7 @@ def _search(name, feats, extr, revs, sk_list, options, rev_opts, path, cli, ref,
                     # features in order: each extrude only the ways it changes the solid, each
                     # fillet or chamfer on the edges that fit (one pass, not every combination)
                     reach = [-1]
-                    for d in _sequential(name, feats, dict(choices), planes, constraints, cli, os.path.dirname(path), ref, reach):
+                    for d in _sequential(name, feats, dict(choices), planes, constraints, cli, os.path.dirname(path), ref, reach, dead):
                         with open(path, "w", encoding="utf-8") as fh:
                             json.dump(d, fh)
                         if _judge(cli, path, ref) and same_shape(cli, ref_path, path):
@@ -790,6 +791,28 @@ def _dkey(d: dict) -> str:
     return json.dumps(d, sort_keys=True)
 
 
+def _freeze(v):
+    """A hashable form of a search choice, including nested face points and edge maps."""
+    if isinstance(v, dict):
+        return tuple(sorted((str(k), _freeze(x)) for k, x in v.items()))
+    if isinstance(v, (list, tuple)):
+        return tuple(_freeze(x) for x in v)
+    if isinstance(v, float):
+        return round(v, 9)
+    return v
+
+
+def _prefix_state(order, i, constraints, relax, choices, picked, planes):
+    """Everything made before step `i` that decides what the next feature can do."""
+    before = order[:i]
+    names = {f.name for f in before}
+    return (i, constraints, bool(relax),
+            tuple(sorted((k, _freeze(v)) for k, v in choices.items() if k in names)),
+            tuple(sorted((k, _freeze(v)) for k, v in picked.items()
+                         if (k.rpartition(":")[2] or k) in names)),
+            tuple((planes or {}).get(f.name, 0) for f in before if f.kind == "sketch"))
+
+
 def _evaluate_design(cli: str, d: dict, tmp: str):
     """`evaluate` of a design, remembered by its content: the same prefix is asked for again at
     every step of the search, and each evaluation is a kernel call."""
@@ -831,7 +854,7 @@ def outside_loops(sk, plane, ref) -> list:
     return sorted(set(out_ids))
 
 
-def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, progress=None):
+def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, progress=None, dead=None):
     """Complete designs, built feature by feature: an extrude takes each direction that changes
     the solid built so far (a boss adds to it, a cut takes from it; a way that does nothing or
     fails is no way SolidWorks built it), a fillet or chamfer each edge set that fits (both
@@ -937,6 +960,14 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             return
         if progress is not None:
             progress[0] = max(progress[0], feats.index(order[i]) if i < len(order) else len(feats))
+        # A partial build is determined by the choices of the features before this one. When an
+        # earlier pass stopped at the same state, every choice of the features after it stops
+        # there too, so skip the whole subtree (the planes alone used to be the whole signature).
+        state = _prefix_state(order, i, constraints, _box["relax"], choices, picked, planes)
+        if dead is not None and state in dead:
+            prune(order[i].name if i < len(order) else "?",
+                  "the same partial build already stopped with these choices")
+            return
         if i == len(order):
             d = features.design(name, feats, choices, planes, constraints, picked)
             d.pop("pending", None)
@@ -1085,6 +1116,8 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 yield from step(i + 1, *unchanged)
             if not seen and unchanged is None:
                 stop(f.name, "every direction or operation of the extrude failed, or was pruned")
+                if dead is not None:
+                    dead.add(state)
             return
         if f.kind in ("revolve", "revcut"):
             # the sketch, axis and angle come from the feature and its sketch; the outer search

@@ -77,6 +77,9 @@ struct Ctx<'a> {
     /// asked for again at every step of the search, and each evaluation is a kernel call.
     evals: HashMap<u64, Option<Eval>>,
     faces: HashMap<u64, Vec<Value>>,
+    /// Partial builds that stopped with these choices: later branches reaching the same state
+    /// stop at the same feature, whatever they choose afterwards.
+    dead: HashSet<String>,
 }
 
 /// A design's content as a cache key.
@@ -92,6 +95,30 @@ fn dkey(d: &Value) -> u64 {
 /// Python's `round(x, 6)` as a key part.
 fn k6(x: Option<f64>) -> i64 {
     (round(x.unwrap_or(0.0), 6) * 1e6).round() as i64
+}
+
+/// A partial build's state before step `i`: everything that determines what the next feature can
+/// do. The planes alone are not enough — the choices made for earlier extrudes, fillets and faces
+/// change the body too.
+fn prefix_state(ctx: &Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks) -> String {
+    let before: HashSet<&str> = sh.order[..i].iter().map(|f| f.name.as_str()).collect();
+    let mut cs: Vec<(&str, &Value)> = choices.iter()
+        .filter(|(k, _)| before.contains(k.as_str()))
+        .map(|(k, v)| (k.as_str(), v))
+        .collect();
+    cs.sort_by_key(|(k, _)| *k);
+    fn name_of(k: &str) -> &str { k.rsplit_once(':').map_or(k, |(_, n)| n) }
+    let mut ps: Vec<(&str, &Value)> = picks.v.iter()
+        .filter(|(k, _)| before.contains(name_of(k)))
+        .map(|(k, v)| (k.as_str(), v))
+        .collect();
+    ps.sort_by_key(|(k, _)| *k);
+    let planes: Vec<(&str, usize)> = sh.order[..i].iter()
+        .filter(|f| f.kind == "sketch")
+        .map(|f| (f.name.as_str(), ctx.planes.get(&f.name).copied().unwrap_or(0)))
+        .collect();
+    serde_json::to_string(&json!({"i": i, "constraints": ctx.constraints, "relax": ctx.relax_box,
+                                  "choices": cs, "picks": ps, "planes": planes})).unwrap_or_default()
 }
 
 impl Ctx<'_> {
@@ -224,6 +251,7 @@ pub fn rebuild(feats: &mut Vec<Feature>, reference: &Value, name: &str, ev: &mut
     let mut ctx = Ctx {
         name: name.into(), feats, planes: HashMap::new(), constraints: true, ev: &mut timed, reference, rf: Some(rf), deadline, out: outcome,
         relax_box: false, box_blocked: false, reach: None, evals: HashMap::new(), faces: HashMap::new(),
+        dead: HashSet::new(),
     };
     // a part with a surface cut or a body delete discards pieces the box check can't foresee:
     // the relaxed pass (which admits them) goes first, with the full budget
@@ -786,6 +814,10 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
     }
     let at = if i < sh.order.len() { ctx.feats.iter().position(|x| x.name == sh.order[i].name).unwrap_or(0) } else { ctx.feats.len() };
     ctx.reach = Some(ctx.reach.map_or(at, |r| r.max(at)));
+    let state = prefix_state(ctx, sh, i, choices, picks);
+    if ctx.dead.contains(&state) {
+        return false;
+    }
     if i == sh.order.len() {
         let d = ctx.design(choices, picks, None);
         return sink(ctx, d);
@@ -852,6 +884,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                     if let Some((c2, p2, v)) = unchanged {
                         return step(ctx, sh, i + 1, &c2, &p2, v, sink);
                     }
+                    ctx.dead.insert(state.clone());
                 }
                 return false;
             }
@@ -1042,6 +1075,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                 if let Some((c2, p_to, v)) = unchanged {
                     return step(ctx, sh, i + 1, &c2, &p_to, v, sink);
                 }
+                ctx.dead.insert(state.clone());
             }
             false
         }
@@ -1584,5 +1618,37 @@ mod tests {
         let mut empty = Product::new(&[]);
         assert_eq!(empty.next(), Some(vec![]));
         assert_eq!(empty.next(), None);
+    }
+
+    #[test]
+    fn prefix_state_ignores_choices_of_features_still_to_come() {
+        let mut feats = vec![
+            Feature::new("sketch", "S1", 0, "moProfileFeature_c"),
+            Feature::new("boss", "B1", 1, "moExtrusion_c"),
+            Feature::new("sketch", "S2", 2, "moProfileFeature_c"),
+        ];
+        let sh = Shared {
+            order: feats.clone(), adds: vec![], takes: vec![], first_scale: 3,
+            cut_after: vec![false; 3], add_after: vec![false; 3],
+        };
+        let mut ev = EvalAll;
+        let reference = json!({});
+        let ctx = Ctx {
+            name: "t".into(), feats: &mut feats,
+            planes: HashMap::from([("S1".to_string(), 1), ("S2".to_string(), 2)]),
+            constraints: true, ev: &mut ev, reference: &reference, rf: None, deadline: 0.0,
+            out: Outcome::default(), relax_box: false, box_blocked: false, reach: None,
+            evals: HashMap::new(), faces: HashMap::new(), dead: HashSet::new(),
+        };
+        let mut choices: Choices = HashMap::new();
+        choices.insert("B1".into(), json!(["positive", null]));
+        choices.insert("B2".into(), json!(["negative", null]));
+        let picks = Picks::new().with("face:B1", json!([1.0, 2.0, 3.0])).with("face:B2", json!([9.0]));
+        let a = prefix_state(&ctx, &sh, 2, &choices, &picks);
+        let mut later = choices.clone();
+        later.insert("B2".into(), json!(["symmetric", null]));
+        assert_eq!(a, prefix_state(&ctx, &sh, 2, &later, &picks.with("face:B2", json!([0.0]))));
+        let changed = picks.with("face:B1", json!([4.0, 2.0, 3.0]));
+        assert_ne!(a, prefix_state(&ctx, &sh, 2, &choices, &changed));
     }
 }

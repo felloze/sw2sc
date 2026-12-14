@@ -49,6 +49,25 @@ class SignatureTests(unittest.TestCase):
         self.assertIn("no build", verify.mismatch_signature(None, self.ev()))
 
 
+class PrefixStateTests(unittest.TestCase):
+    def test_only_choices_of_features_already_built_matter(self):
+        from types import SimpleNamespace
+        order = [SimpleNamespace(name="S1", kind="sketch"), SimpleNamespace(name="B1", kind="boss"),
+                 SimpleNamespace(name="S2", kind="sketch")]
+        choices = {"S1": 0, "B1": ("positive", None), "B2": ("negative", None)}
+        picked = {"face:B1": {"point": [1.0, 2.0, 3.0]}, "face:B2": {"point": [9.0, 9.0, 9.0]}}
+        planes = {"S1": 1, "S2": 2}
+        state = verify._prefix_state(order, 2, True, False, choices, picked, planes)
+        # Choices of features still to come cannot change the body built so far.
+        self.assertEqual(state, verify._prefix_state(
+            order, 2, True, False, dict(choices, B2=("symmetric", None)),
+            dict(picked, **{"face:B2": {"point": [0.0, 0.0, 0.0]}}), dict(planes, S2=3)))
+        # A different face choice for a feature already built is a different partial build.
+        self.assertNotEqual(state, verify._prefix_state(
+            order, 2, True, False, choices, dict(picked, **{"face:B1": {"point": [4.0, 2.0, 3.0]}}), planes))
+        self.assertNotEqual(state, verify._prefix_state(order, 2, True, True, choices, picked, planes))
+
+
 class CheckoutTests(unittest.TestCase):
     def checkout(self):
         tmp = tempfile.mkdtemp(prefix="sw2sc-k-")

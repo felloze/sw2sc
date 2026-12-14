@@ -6,6 +6,8 @@
 
 > **第 0 步执行结果（2026-12-14）**：F-046 已核实为 parity 未统一——Python 仍用 `_tagged_faces` 的保存实体面证据，Rust 在 honesty revert 后把 `draft`/`moveface` 标为 TBD；`ISSUES.md`、`ROADMAP.md`、`CHANGELOG.md` 和工作日志已更正，F-046 回到 in progress。B-028/F-038 未找到本地 owner 分支，按可认领 TBD 处理。F-035 与 CTC03/05 已明确为 reader 完成 / 重建搜索剩余，不再重复立题。
 
+> **第一步进展**：内容级死前缀剪枝已在 Python 与 Rust 实现；状态包含已构建特征的选择、面选择、草图平面和约束/松弛通道，而不只是平面集合。双语言合成测试通过；真实超时样本不在本机，暂不声明加速数字。F-035、VarFillet 和 F-011 仍待做。
+
 ## 1. 结论摘要
 
 剩余项不是同一种“待修 bug”，按瓶颈可分为四类：
