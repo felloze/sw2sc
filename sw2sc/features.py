@@ -21,6 +21,11 @@ from dataclasses import dataclass, field
 from . import archive
 
 STREAM = "Contents/Config-0-ResolvedFeatures"
+
+
+def stream_for(config_index: int) -> str:
+    """The feature stream of one SolidWorks configuration (F-013)."""
+    return f"Contents/Config-{config_index}-ResolvedFeatures"
 SKETCH = "moProfileFeature_c"
 BOSS = "moExtrusion_c"
 REVOLVE = "moRevolution_c"
@@ -272,22 +277,24 @@ def _triads(b: bytes, start: int, end: int):
 
 
 # --- the tree ---------------------------------------------------------------------------------
-def read(sw) -> list[Feature] | None:
+def read(sw, config_index: int = 0) -> list[Feature] | None:
     """The part's features in order, or None when the stream can't be numbered yet (files saved
-    before 2015 carry on the numbering from another section; not settled).
-    
+    before 2015 carry on the numbering from another section; not settled). `config_index` picks
+    the configuration's `Config-N-ResolvedFeatures` stream (F-013).
+
     LOOP PREVENTION: Stops after MAX_FEATURE_ITERATIONS passes over `named` without adding
     features, to avoid infinite loops on corrupted or unnumbered streams. Also caps recursion
     depth to MAX_RECURSION_DEPTH to prevent stack overflows."""
-    b = sw.streams.get(STREAM)
+    stream = STREAM if config_index == 0 else stream_for(config_index)
+    b = sw.streams.get(stream)
     if not b:
         return None
     start = archive.start_number(b)
     old_file = start is None
     outside = None
     if start is None:
-        # files saved before 2015 carry on Contents/Config-0's numbering
-        main = sw.streams.get(STREAM.replace("-ResolvedFeatures", ""))
+        # files saved before 2015 carry on that configuration's Contents/Config-N numbering
+        main = sw.streams.get(stream.replace("-ResolvedFeatures", ""))
         if main:
             outside = set(archive.class_numbers(archive.records(main, 0)).values())
         start = archive.old_start_number(b, outside)
@@ -667,7 +674,7 @@ def read(sw) -> list[Feature] | None:
             f = Feature("import", nm, r.offset, r.cls)
             if local is None:
                 from . import geometry
-                local = geometry.local_bodies(sw)
+                local = geometry.local_bodies(sw, config_index)
             f.import_body = local.get(nm)
         elif r.cls == "moRefPlane_c":
             # a plane the user added: written at the place it ends up (its definition, offset or
@@ -725,7 +732,7 @@ def read(sw) -> list[Feature] | None:
     if imps:
         from . import geometry
         try:
-            srcs = {d for _n, d in geometry.parasolid_sources(sw)}
+            srcs = {d for _n, d in geometry.parasolid_sources(sw, config_index)}
         except Exception:  # noqa: BLE001 - unreadable geometry must not lose the tree
             srcs = set()
         if len(imps) == 1 and len(srcs) == 1:

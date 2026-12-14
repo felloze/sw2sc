@@ -272,10 +272,17 @@ fn sibling(name: &str) -> Option<Vec<u8>> {
 /// An assembly opened as its own design: components, placements and each part's solid, with the
 /// loss report. No rebuild check: an assembly has no single solid to compare against, and the
 /// parts come in as the solids SolidWorks saved rather than as rebuilt trees.
-fn import_assembly(sw: &SwFile, name: &str, file_name: &str) -> Result<String, PluginError> {
+///
+/// With `link`, each part and each subassembly also carries a link to a design of its own, named
+/// after its file beside this one, and a subassembly's children are placed by a combined STEP
+/// rather than repeated as components here. The importer writes one design and cannot make the
+/// others, so the link is unfollowable until those designs exist: the geometry is embedded as
+/// well, which is what the opened design shows.
+fn import_assembly(sw: &SwFile, name: &str, file_name: &str, link: bool) -> Result<String, PluginError> {
     control::progress(0.2, "Reading the assembly tree");
     let mut load = |n: &str| sibling(n);
-    let (d, report) = convert_assembly(sw, name, file_name, true, &mut load)
+    let mut linked = |n: &str, b: &[u8]| Some((format!("{n}.solidcraft"), sw2sc_core::sha::sha256_hex(b)));
+    let (d, report) = convert_assembly(sw, name, file_name, true, &mut load, if link { Some(&mut linked) } else { None })
         .map_err(|e| PluginError::Unsupported(e))?;
     control::progress(0.9, "Writing the design");
     let text = serde_json::to_vec(&d).map_err(|e| invalid("design", e))?;
@@ -303,7 +310,7 @@ impl Guest for Importer {
             if opts["probe_files"].as_bool().unwrap_or(false) {
                 return Err(probe_assembly(&sw, opts["probe_outside"].as_bool().unwrap_or(false)));
             }
-            return import_assembly(&sw, &name, &file.name);
+            return import_assembly(&sw, &name, &file.name, opts["link_subassemblies"].as_bool().unwrap_or(true));
         }
         control::progress(0.15, "Reading the feature tree and the solid");
         let mut ev = HostEvaluator { start_ms: clock::now(), evals: std::cell::Cell::new(0), shape_failure: None };

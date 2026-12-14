@@ -44,11 +44,66 @@ Each release has a survey log in `logs/survey-<version>.md`.
   of both fixtures: **189 of 189 identical** (properties, features, configurations, material), and
   in the converted design all **106 components of the public assembly carry the same metadata and
   the same properties** as the Python one — 2,618 feature entries between them — with the same
-  design-level metadata keys. `plugin test` still passes 5 of 5 with its pinned counts unmoved.
+  design-level metadata keys. `plugin test` passed 5 of 5 with its pinned counts unmoved.
+- **The assembly now links, as the vault does.** `convert_assembly` takes `link_for(name, bytes)`,
+  the port of the `link_for` argument of `solidcraft.convert`: a part links to a design named after
+  its own file, and a subassembly becomes **one component** whose bodies come from a STEP assembly
+  of the parts under it, so a linked subassembly's children no longer repeat as components and
+  placements of the top design. `sw2sc/stepasm.rs` writes that file (port of `stepasm.py`): each
+  part's entities copied with their numbers shifted and its own product block dropped, one
+  `REPRESENTATION_MAP` per distinct part and one `MAPPED_ITEM` per placement. `sw2sc/sha.rs` is a
+  dependency-free SHA-256 for the `file_sha256` each link carries, taken over the SolidWorks file
+  the link stands for. `link_subassemblies` (default on) switches it off; off is the design above.
+- The importer hands over one design and cannot write the others, so those links name
+  `<file>.solidcraft` beside it and stay unfollowable until each part and subassembly has been
+  imported and saved there too. The geometry is embedded as well, which is what the opened design
+  shows, and the loss report says so in one item rather than leaving it to be discovered.
+- **A linked subassembly's bodies are placed from the parent's tree, not the subassembly's own
+  file** (F-049): the top file's `COMPINSTANCETREE` holds the placement the top document shows, and
+  the two differ on real files. Measured in the kernel against the same design with linking off,
+  every body of the plugin's linked design sat where the unlinked one puts it, while the old
+  reference path (the sub's own design) left several bodies millimetres away. **F-049 is now fixed
+  in Python too:** `solidcraft._tree_leaves` composes the linked STEP from the parent's tree, as the
+  plugin does, and `vault.asm_link` is gone — `vault.import_tree` links each part and subassembly to
+  the design it wrote, with that design's hash. Measured in the kernel after a vault import: all
+  bodies of two private assemblies sat within 1e-13 mm of their embedded counterparts, with one
+  hidden placement omitted from linked geometry by design.
 - `plugin/package/sw2sc/tests/`, run by `solidcraft-cli plugin test` on the real host and its real
-  limits: the assembly with those exact numbers, the file-reach probe (`probe_files`), the
-  folder-boundary refusal, and a part import that must keep passing. The SolidWorks files
-  themselves are copied in by hand and stay out of git.
+  limits: two assemblies, the file-reach probe (`probe_files`), the folder-boundary refusal, and a
+  part import that must keep passing. The SolidWorks files themselves are copied in by hand and
+  stay out of git.
+- **The assembly case no longer pins counts.** The public connector sample those numbers came from
+  is not on this machine, and the assemblies in the folder now are private, so `assembly.json` asks
+  only that the design opens with no failed feature, as `machine.json` does, and
+  `assembly_embedded.json` covers the same file with linking switched off. Parity is checked
+  locally: `plugin/tools/compare_assembly.py` (new) converts the same folder both ways with
+  `sw2sc.convert(path, folder, True, link_for, feature_tree=False)` and compares two designs of one
+  assembly field by field. Done that way on both
+  assemblies, components, placements, feature ids, links, hidden paths and `next_id` agree in every
+  case, in both modes; what remains apart is the last digits of numbers inside the part STEP, which
+  the unlinked path already differed by before any of this.
+- `plugin/tools/check_vault_links.py` (new): imports a folder into a temporary vault without a
+  feature-tree rebuild, checks that every link names a file beside the design and carries that
+  file's SHA-256, evaluates each assembly with `solidcraft-cli`, and with `--compare` imports again
+  with linking off and pairs every body by volume and centre of mass. Run on two private assemblies:
+  25 designs, no failed conversions, no missing links, no feature errors, no body out of place.
+- Vault paths work when the source and the vault sit on different drives: `commonpath` used to
+  raise instead of answering false in `import_tree` and the GUI's folder check. Both now use one
+  containment helper that treats another drive as outside.
+- **Part configurations are converted, not just named** (F-007/F-013). KeyWords' `<Configuration
+  id>` maps each name to its `Config-N-*` streams, so Python and Rust read that configuration's
+  saved solid and feature stream instead of always the first. A part with more than one solid now
+  writes one import feature per configuration and a SolidCraft configuration table with one row per
+  SolidWorks name, its active row set; the feature tree is left out for those parts. Assemblies get
+  configuration rows with names only. Checked on a private two-configuration part in both the
+  Python and plugin paths: the same names, suppressed features and rows, and in the kernel the two
+  configurations measure different solids, switching correctly when a row is activated.
+- **Correction to the 0.18.0 Draft/Move Face claim (F-046):** that release note said both paths
+  converted those features using faces found from the part's own solid. The current tree does not:
+  Python still fills `final_planes` from `_tagged_faces` (saved-solid evidence), while Rust marks
+  `draft`/`moveface` as TBD in `features/read.rs` after the honesty revert. `ISSUES.md` and
+  `ROADMAP.md` treat F-046 as in progress until the two paths agree; the NIST CTC03/05 failures are
+  rebuild/search work, not proof of a reader fix.
 - Referenced subassembly files are read for their metadata and then dropped from the cache rather
   than held, so a tree costs memory only for its parts; `definitions_read` counts every definition,
   as Python's does. A file that opens but will not parse now drops its bytes too instead of keeping

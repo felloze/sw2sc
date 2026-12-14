@@ -25,7 +25,7 @@ import shutil
 import subprocess
 from dataclasses import dataclass, field
 
-from . import __version__, model, solidcraft, stepasm, validate, workflow
+from . import __version__, model, solidcraft, validate, workflow
 
 INDEX = "vault.json"
 REPORT = "VAULT.md"
@@ -44,6 +44,16 @@ def sha256_file(path: str) -> str:
 
 def _posix(p: str) -> str:
     return p.replace("\\", "/")
+
+
+def _within(root: str, path: str) -> bool:
+    """Whether `path` is `root` or below it. On Windows the two can sit on different drives,
+    where `commonpath` raises instead of answering false."""
+    root, path = os.path.abspath(root), os.path.abspath(path)
+    try:
+        return os.path.commonpath([root, path]) == root
+    except ValueError:
+        return False
 
 
 def _design_rel(src_rel: str) -> str:
@@ -164,7 +174,7 @@ def _bottom_up(source: str, assemblies: list[str], index, log) -> list[str]:
         for md in doc.tree.models.values():
             if md.id != doc.tree.root and md.doc_type == "ASSEMBLY" and md.file_path:
                 f = index.find(md.file_path, here)
-                if f and os.path.commonpath([source, os.path.abspath(f)]) == source:
+                if f and _within(source, f):
                     uses[rel].add(os.path.relpath(os.path.abspath(f), source))
     order, state = [], {}
 
@@ -190,7 +200,7 @@ def import_tree(source: str, vault: str, keep_originals: bool = True, use_git: b
     source, vault = os.path.abspath(source), os.path.abspath(vault)
     if not os.path.isdir(source):
         raise ValueError(f"not a folder: {source}")
-    if source == vault or os.path.commonpath([source, vault]) == source:
+    if _within(source, vault):
         raise ValueError("the vault must be outside the folder being imported")
     os.makedirs(vault, exist_ok=True)
     res = ImportResult()
@@ -202,19 +212,12 @@ def import_tree(source: str, vault: str, keep_originals: bool = True, use_git: b
     index = solidcraft.FileIndex(source)
     parts = [r for r in sw_files if r.lower().endswith(".sldprt")]
     assemblies = [r for r in sw_files if r.lower().endswith(".sldasm")]
-    step_cache: dict[str, tuple[str, str]] = {}  # design rel -> (sha, step text)
+    texts: dict[str, str | None] = {}  # source part -> its STEP text, shared across this import
 
-    def part_link(design_rel: str):
-        if design_rel not in step_cache:
-            path = os.path.join(vault, design_rel)
-            try:
-                with open(path, encoding="utf-8") as fh:
-                    d = json.load(fh)
-                step = next((f["step"] for f in d.get("features", []) if f.get("type") == "import"), None)
-                step_cache[design_rel] = (sha256_file(path), step) if step else (None, None)
-            except (OSError, ValueError):
-                step_cache[design_rel] = (None, None)
-        return step_cache[design_rel]
+    def design_sha(design_rel: str):
+        """The hash a link records: of the design file the component points at."""
+        path = os.path.join(vault, design_rel)
+        return sha256_file(path) if os.path.isfile(path) else None
 
     def record(rel, kind, src_sha, design, rep, deps):
         meta = design.get("metadata", {})
@@ -224,7 +227,7 @@ def import_tree(source: str, vault: str, keep_originals: bool = True, use_git: b
         for o in design.get("occurrences", []):
             if o.get("parent", 0) == 0 and kind == "assembly":
                 f = rep.component_files.get(o["component"])
-                if f and os.path.commonpath([source, os.path.abspath(f)]) == source:
+                if f and _within(source, f):
                     child = _design_rel(os.path.relpath(f, source))
                     uses[child] = uses.get(child, 0) + 1
         hidden = {p[0] for p in (design.get("visibility") or {}).get("hidden_occurrences", []) if len(p) == 1}
@@ -267,12 +270,12 @@ def import_tree(source: str, vault: str, keep_originals: bool = True, use_git: b
             res.unchanged += 1
             return
         try:
-            design, rep = solidcraft.convert(src, None, True, link_for, index)
+            design, rep = solidcraft.convert(src, None, True, link_for, index, step_cache=texts)
             problems = validate.validate(design)
             if problems:
                 raise ValueError("; ".join(problems[:3]))
             _write_text(os.path.join(vault, drel), _design_text(design))
-            step_cache.pop(drel, None)
+            texts.pop(src, None)
             items[drel] = record(rel, kind, src_sha, design, rep, deps or {})
             res.converted += 1
             res.warnings += len(rep.warnings)
@@ -289,59 +292,23 @@ def import_tree(source: str, vault: str, keep_originals: bool = True, use_git: b
         convert_one(rel, "part")
 
     assemblies = _bottom_up(source, assemblies, index, log) if link_subassemblies else assemblies
-    asm_steps: dict[str, tuple[str, str] | None] = {}  # design rel -> (sha, assembled STEP)
-
-    def design_leaves(drel: str, depth: int = 0):
-        """Part placements of a vault design, by its file (for nested subassembly links)."""
-        try:
-            with open(os.path.join(vault, drel), encoding="utf-8") as fh:
-                d = json.load(fh)
-        except (OSError, ValueError):
-            return None
-        base = os.path.dirname(drel)
-
-        def inner(link):
-            child = _posix(os.path.normpath(os.path.join(base, link["path"])))
-            if not child.endswith(".sldasm.solidcraft") or depth > 32:
-                return None
-            return design_leaves(child, depth + 1) or None
-        return stepasm.leaf_placements(d, inner)
-
-    def asm_link(drel: str):
-        if drel not in asm_steps:
-            path = os.path.join(vault, drel)
-            asm_steps[drel] = None
-            if os.path.isfile(path) and "failed" not in items.get(drel, {"failed": 1}):
-                try:
-                    leaves = design_leaves(drel)
-                    if leaves:
-                        name = os.path.basename(drel).split(".")[0]
-                        asm_steps[drel] = (sha256_file(path), stepasm.StepAssembly(name).write(leaves))
-                except (ValueError, KeyError, IndexError, TypeError) as e:
-                    log(f"  subassembly {drel} kept unlinked: {e}")
-        return asm_steps[drel]
-
     log(f"Assemblies: {len(assemblies)}")
     for rel in assemblies:
         adir = os.path.dirname(_design_rel(rel))
         deps: dict[str, str] = {}
 
         def link_for(part_path, adir=adir, deps=deps):
+            """(path of the linked design, its hash) for one file this assembly uses. A design that
+            was not written, because its own conversion failed, has no hash and is not linked."""
             part_path = os.path.abspath(part_path)
-            if os.path.commonpath([source, part_path]) != source:
+            if not _within(source, part_path):
                 return None
             drel = _design_rel(os.path.relpath(part_path, source))
-            if part_path.lower().endswith(".sldasm"):
-                got = asm_link(drel)
-                if not got:
-                    return None
-                sha, step = got
-            else:
-                sha, step = part_link(drel)
+            sha = design_sha(drel)
             if not sha:
                 return None
             deps[drel] = sha
-            return _posix(os.path.relpath(os.path.join(vault, drel), os.path.join(vault, adir))), sha, step
+            return _posix(os.path.relpath(os.path.join(vault, drel), os.path.join(vault, adir))), sha
         # which part designs this assembly would link to, to decide whether it is up to date
         probe: dict[str, str] = {}
         prev = old.get(_design_rel(rel))

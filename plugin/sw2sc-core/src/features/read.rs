@@ -672,7 +672,13 @@ fn is_fillet_class(cls: &str, saved_type: Option<&str>) -> bool {
 
 /// The part's features in order, or None when the stream can't be numbered.
 pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
-    let b: &[u8] = sw.streams.get(STREAM)?;
+    read_config(sw, 0)
+}
+
+/// One configuration's features, from its own `Contents/Config-N-ResolvedFeatures` stream (F-013).
+pub fn read_config(sw: &SwFile, config: usize) -> Option<Vec<Feature>> {
+    let stream = stream_for(config);
+    let b: &[u8] = sw.streams.get(&stream)?;
     if b.is_empty() {
         return None;
     }
@@ -680,8 +686,8 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
     let old_file = start.is_none();
     let mut outside: Option<HashSet<i64>> = None;
     if start.is_none() {
-        // files saved before 2015 carry on Contents/Config-0's numbering
-        if let Some(main) = sw.streams.get(&STREAM.replace("-ResolvedFeatures", "")) {
+        // files saved before 2015 carry on that configuration's Contents/Config-N numbering
+        if let Some(main) = sw.streams.get(&stream.replace("-ResolvedFeatures", "")) {
             outside = Some(archive::class_numbers(&archive::records(main, Some(0), None, false)).values().copied().collect());
         }
         start = Some(archive::old_start_number(b, outside.as_ref())?);
@@ -1091,7 +1097,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             // feature's name among the local bodies)
             f = Feature::new("import", nm, r.offset, cls);
             if local.is_none() {
-                local = Some(crate::step::local_bodies(sw));
+                local = Some(crate::step::local_bodies_config(sw, Some(config)));
             }
             f.import_body = local.as_ref().and_then(|l| l.get(nm.as_str()).cloned());
         } else if cls == "moRefPlane_c" {

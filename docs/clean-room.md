@@ -261,3 +261,12 @@ Record each new finding here.
   feature's sketch, a hole's sketch, a fillet's edge names, and a mirror's or pattern's repeated
   features. The repeated-features list was the one reference not remapped; it is a fixed layout
   rule of the converter's own design JSON, not new file decoding.
+
+- **The subtree a top assembly stores is not the subassembly's own file:** `COMPINSTANCETREE`
+  carries the whole nested tree, and the instance transforms it stores inside a subassembly are the
+  ones the top document shows. Converting that subassembly's own `.sldasm` and taking its leaf
+  placements gives a different frame for the same parts: on a private assembly with four linked
+  subassemblies, six of the sixteen bodies land millimetres away from where the top document places
+  them, measured as body centres of mass in the kernel after opening both designs (figures in
+  `logs/working-log.md`). So the importer composes a linked subassembly's STEP from the parent's
+  tree, which is what the embedded design is built from too and what agrees with it body for body.

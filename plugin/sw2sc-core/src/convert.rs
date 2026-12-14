@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use crate::features::{read, Feature};
 use crate::search::{rebuild, Outcome};
 use crate::step::{part_to_step, VERSION};
+use crate::stepasm::{mat_mul, Placement, StepAssembly};
 use crate::swfile::SwFile;
 use crate::verify::{fully_decoded, mismatch_signature, same, Evaluator};
 
@@ -85,7 +86,26 @@ fn identity() -> Value {
 /// The part as SolidCraft design JSON, with the loss report.
 pub fn convert_part(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluator) -> Result<(Value, Report), String> {
     let mut rep = Report::default();
-    let (step, warnings, left_out) = part_to_step(sw, name);
+    // KeyWords names the configurations and gives the `id` used in each Config-N stream. More
+    // than one saved solid becomes more than one import feature, selected by a config table.
+    let keywords = sw.xml(KEYWORDS_STREAM).unwrap_or_default();
+    let (_, config_names, _) = crate::model::parse_keywords(&keywords);
+    let config_ids = crate::model::parse_config_ids(&keywords);
+    let mut variants: Vec<(String, String)> = Vec::new();
+    let mut variant_of: Vec<usize> = Vec::new();
+    for (cname, idx) in config_names.iter().zip(config_ids.iter()) {
+        let (text, _warnings, _left) = crate::step::part_to_step_config(sw, cname, Some(*idx));
+        variant_of.push(if text.is_some() { variants.len() } else { 0 });
+        if let Some(t) = text {
+            variants.push((cname.clone(), t));
+        }
+    }
+    let multi = variants.len() > 1;
+    let (step, warnings, left_out) = if multi {
+        (Some(variants[variant_of[0]].1.clone()), Vec::new(), 0)
+    } else {
+        part_to_step(sw, name)
+    };
     for w in warnings.iter().filter(|w| !w.starts_with("face ")) {
         rep.item("info", "Notes from reading the geometry", name, w, "geometry");
     }
@@ -95,14 +115,42 @@ pub fn convert_part(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evalu
     let Some(step) = step else {
         return Err(warnings.first().cloned().unwrap_or_else(|| "no geometry in the part".into()));
     };
-    let base = json!({
+    let (features, next_id, table) = if multi {
+        let active = variant_of[0];
+        let mut feats = Vec::new();
+        let mut columns = Vec::new();
+        let mut fid = 3;
+        for (vi, (cname, text)) in variants.iter().enumerate() {
+            feats.push(json!({"id": fid, "name": format!("{name} ({cname})"), "suppressed": vi != active,
+                              "component": 1, "type": "import", "file": file_name, "step": text}));
+            columns.push(json!({"suppress": fid}));
+            fid += 1;
+        }
+        let mut rows = Vec::new();
+        for (cname, vi) in config_names.iter().zip(&variant_of) {
+            let cells: Vec<&str> = (0..variants.len()).map(|k| if k == *vi { "false" } else { "true" }).collect();
+            rows.push(json!({"id": fid, "name": cname, "cells": cells}));
+            fid += 1;
+        }
+        (json!(feats), fid, Some(json!({"columns": columns, "rows": rows, "active": config_names[0]})))
+    } else {
+        (json!([{"id": 3, "name": name, "suppressed": false, "component": 1, "type": "import", "file": file_name, "step": step}]), 4, None)
+    };
+    let mut base = json!({
         "format": FORMAT, "name": name, "units": "mm", "params": [],
         "metadata": {METADATA_KEY: {"converter": format!("sw2sc {} (plugin)", VERSION.trim())}},
         "components": [{"id": 1, "name": name, "parent": 0, "metadata": {METADATA_KEY: {"file": file_name}}}],
         "occurrences": [{"id": 2, "component": 1, "parent": 0, "name": format!("{name}:1"), "transform": identity(), "grounded": true}],
-        "features": [{"id": 3, "name": name, "suppressed": false, "component": 1, "type": "import", "file": file_name, "step": step}],
-        "next_id": 4,
+        "features": features,
+        "next_id": next_id,
     });
+    if let Some(table) = table {
+        base["configs"] = table;
+        rep.summary = format!("{name}: {} configurations switchable in SolidCraft", variants.len());
+        rep.item("info", "Configurations kept as geometries", name,
+                 "each configuration keeps its own saved solid; the feature tree is left out", "configurations");
+        return Ok((base, rep));
+    }
     let feats = match read(sw) {
         Some(f) => f,
         None => {
@@ -421,22 +469,35 @@ fn source_meta(
     info
 }
 
+/// What a link says about one referenced file: the path of the design it stands for, relative to
+/// the design being written (`/` separators, as `validate` requires of a link), and the SHA-256 of
+/// the file behind it.
+///
+/// The geometry is not the caller's to hand over, as it is to Python's `link_for` (which reads a
+/// design it wrote earlier): this crate converts each part itself, and builds the STEP assembly of a
+/// linked subassembly from the tree, because the solids are only known in the pass below.
+pub type Linked = (String, String);
+
 /// An assembly as SolidCraft design JSON: one component per definition, one occurrence per
 /// placement, and every part's solid embedded as a STEP import feature in its own component.
 ///
 /// Port of the assembly branch of `solidcraft.convert` (`solidcraft.py:236-399`) with
-/// `link_for=None` and `feature_tree` off: a subassembly is expanded here rather than linked to
-/// its own design, and each part contributes its saved solid, not its feature tree.
+/// `feature_tree` off. Without `link_for` each subassembly is expanded here and each part
+/// contributes its saved solid, not its feature tree. With it, as in the vault, a part links to its
+/// own design and a subassembly becomes one linked component placed by a STEP assembly of its
+/// parts: its children stay in that design instead of repeating as components here.
 ///
 /// `load(name)` returns the bytes of a file named beside the assembly, or None. It is called once
 /// per file name; the caller decides how a file is found (the plugin asks the host, the command
-/// line reads its folder).
+/// line reads its folder). `link_for(name, bytes)` is asked once for each file it may link, with
+/// the bytes `load` returned.
 pub fn convert_assembly(
     sw: &SwFile,
     name: &str,
     file_name: &str,
     with_geometry: bool,
     load: &mut dyn FnMut(&str) -> Option<Vec<u8>>,
+    mut link_for: Option<&mut dyn FnMut(&str, &[u8]) -> Option<Linked>>,
 ) -> Result<(Value, Report), String> {
     let mut rep = Report::default();
     let xml = sw
@@ -515,6 +576,15 @@ pub fn convert_assembly(
     }
     let mut definitions_read = 0;
     let mut definitions_missing = 0;
+    let mut subs_linked = 0usize;
+    let mut parts_linked = 0usize;
+    // Which definitions were made into links rather than expanded, and which component and Import
+    // feature each one holds: (model id, component, feature id). The assembled STEP of a linked
+    // subassembly is written once its parts' solids are known, in the geometry pass below, so its
+    // feature is reserved here and filled there.
+    let mut linked_asm: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut linked_subs: Vec<(String, i64, i64)> = Vec::new();
+    let mut unlinked: Vec<(i64, i64)> = Vec::new();
 
     // A definition's component, made once: a part used four times is one component placed four
     // times, which is what SolidCraft's Browser and bill of materials want.
@@ -565,6 +635,23 @@ pub fn convert_assembly(
                                     // A subassembly's structure is already in this tree: its file is
                                     // read for metadata and then dropped, so only parts hold memory.
                                     if is_asm {
+                                        // Linked: one component, one Import feature reserved for the
+                                        // STEP assembly of its parts, and no descent below it.
+                                        let got = match (with_geometry, link_for.as_mut()) {
+                                            (true, Some(lf)) => lf(&base, &bytes),
+                                            _ => None,
+                                        };
+                                        if let Some((rel, sha)) = got {
+                                            let fid = nid!();
+                                            design["features"].as_array_mut().unwrap().push(json!({
+                                                "id": fid, "name": short, "suppressed": false,
+                                                "component": cid, "type": "import", "file": rel, "step": "",
+                                            }));
+                                            link_component(&mut design, cid, &rel, fid, &sha);
+                                            linked_asm.insert(mid.to_string());
+                                            linked_subs.push((mid.to_string(), cid, fid));
+                                            subs_linked += 1;
+                                        }
                                         cache.remove(&base);
                                     } else {
                                         part_files.insert(cid, (base.clone(), short.clone()));
@@ -659,7 +746,9 @@ pub fn convert_assembly(
             if r.hidden || r.suppressed {
                 hidden.push((comp_id, oid));
             }
-            queue.push_back((r.model_ref.clone(), child_comp, depth + 1));
+            if !linked_asm.contains(&r.model_ref) {
+                queue.push_back((r.model_ref.clone(), child_comp, depth + 1));
+            }
         }
     }
     design["components"] = json!(components.values().cloned().collect::<Vec<_>>());
@@ -696,45 +785,240 @@ pub fn convert_assembly(
         "faces_left_out": 0,
     });
     if with_geometry {
+        let mut steps: HashMap<String, Option<String>> = HashMap::new();
+        let mut left_out_total = 0i64;
         for (cid, (file, pname)) in part_files.iter() {
-            let bytes = match cache.get(file).and_then(|v| v.as_ref()) {
-                Some(b) => b.clone(),
-                None => continue,
+            let (cid, file, pname) = (*cid, file.clone(), pname.clone());
+            let Some(step) = part_step(&file, &pname, load, &mut cache, &mut steps, &mut rep, &mut left_out_total)
+            else {
+                continue;
             };
-            let sw = match SwFile::from_bytes(file, &bytes) {
-                Ok(s) => s,
-                Err(e) => {
-                    rep.item("degraded", "Referenced file unreadable", pname, &e.0, "geometry_unreadable");
-                    continue;
+            let got = match (link_for.as_mut(), cache.get(&file).and_then(|v| v.as_ref())) {
+                (Some(lf), Some(bytes)) => lf(&file, bytes),
+                _ => None,
+            };
+            let fid = nid!();
+            let file_name = match &got { Some((rel, _)) => rel.clone(), None => file.clone() };
+            design["features"].as_array_mut().unwrap().push(json!({
+                "id": fid, "name": pname, "suppressed": false, "component": cid,
+                "type": "import", "file": file_name, "step": step,
+            }));
+            match got {
+                Some((rel, sha)) => {
+                    link_component(&mut design, cid, &rel, fid, &sha);
+                    parts_linked += 1;
                 }
-            };
-            let (step, warnings, left_out) = crate::step::part_to_step(&sw, pname);
-            for w in warnings.iter().filter(|w| !w.starts_with("face ")) {
-                rep.item("info", "Notes from reading the geometry", pname, w, "geometry");
-            }
-            if left_out > 0 {
-                rep.item("degraded", "Faces left out of the solid", pname,
-                         &format!("{} faces left out; the body will be open", left_out), "faces_left_out");
-                stats["faces_left_out"] = json!(stats["faces_left_out"].as_i64().unwrap_or(0) + left_out as i64);
-            }
-            if let Some(step) = step {
-                stats["parts_with_geometry"] = json!(stats["parts_with_geometry"].as_i64().unwrap_or(0) + 1);
-                design["features"].as_array_mut().unwrap().push(json!({
-                    "id": nid!(), "name": pname, "suppressed": false, "component": cid,
-                    "type": "import", "file": file, "step": step,
-                }));
+                None => stats["parts_with_geometry"] = json!(stats["parts_with_geometry"].as_i64().unwrap_or(0) + 1),
             }
         }
+        // A linked subassembly's own geometry: every part it holds, placed as the tree places it,
+        // combined into one STEP. The reference takes this from the subassembly's design file; the
+        // top file carries the same subtree, so it is taken from here instead.
+        for (mid, cid, fid) in linked_subs.iter() {
+            let mut leaves: Vec<Placement> = Vec::new();
+            collect_leaves(
+                &tree, mid, &IDENTITY, 0, load, &mut cache, &mut steps, &mut rep, &mut left_out_total, &mut leaves,
+            );
+            let short = match design["components"].as_array().unwrap().iter().find(|c| c["id"] == *cid) {
+                Some(c) => c["name"].as_str().unwrap_or("").to_string(),
+                None => String::new(),
+            };
+            let known: HashMap<String, String> = steps.iter().filter_map(|(k, v)| v.clone().map(|v| (k.clone(), v))).collect();
+            match StepAssembly::new(&short).write(&leaves, &known) {
+                Ok(text) => {
+                    if let Some(f) = design["features"].as_array_mut().unwrap().iter_mut().find(|f| f["id"] == *fid) {
+                        f["step"] = json!(text);
+                    }
+                }
+                Err(e) => {
+                    rep.item("degraded", "Subassembly geometry not written", &short, &e, "sub_link_step");
+                    unlinked.push((*cid, *fid));
+                }
+            }
+        }
+        // A link whose Import feature did not survive is no link at all: `validate` requires a link
+        // to name a feature of its own component, so both go together.
+        if !unlinked.is_empty() {
+            let feats: Vec<Value> = design["features"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|f| !unlinked.iter().any(|(_, fid)| f["id"] == *fid))
+                .cloned()
+                .collect();
+            design["features"] = Value::Array(feats);
+            if let Some(map) = design["links"].as_object_mut() {
+                for (cid, _) in &unlinked {
+                    map.remove(&cid.to_string());
+                }
+            }
+            subs_linked -= unlinked.len().min(subs_linked);
+        }
+        stats["faces_left_out"] = json!(left_out_total);
     } else {
         rep.item("info", "Geometry not converted", name, "components hold structure only", "no_geometry");
     }
+    if subs_linked > 0 {
+        stats["subassemblies_linked"] = json!(subs_linked);
+    }
+    if parts_linked > 0 {
+        stats["parts_linked"] = json!(parts_linked);
+    }
+    if subs_linked > 0 || parts_linked > 0 {
+        rep.item(
+            "info",
+            "Links name designs this import does not write",
+            name,
+            "each link points at a file beside this design, made by converting that part or subassembly on its own; its geometry is embedded here too, so the design opens as it stands",
+            "links_unwritten",
+        );
+    }
+    if design.get("configs").is_none() && top_configs.len() > 1 {
+        // Names without per-configuration geometry still become real SolidCraft configurations.
+        let mut rows = Vec::new();
+        for cname in &top_configs {
+            rows.push(json!({"id": nid!(), "name": cname, "cells": []}));
+        }
+        design["configs"] = json!({"columns": [], "rows": rows, "active": top_configs[0]});
+    }
     design["next_id"] = json!(next_id);
     rep.details = json!({"stats": stats});
-    rep.summary = format!(
+    let mut summary = format!(
         "{}: {} components, {} placements, {} parts with geometry",
         name, stats["components"], stats["occurrences"], stats["parts_with_geometry"]
     );
+    if subs_linked > 0 || parts_linked > 0 {
+        summary += &format!(", {} subassemblies linked, {} parts linked", subs_linked, parts_linked);
+    }
+    rep.summary = summary;
     Ok((design, rep))
+}
+
+/// The `links` entry a component carries: the design it stands for, the Import feature that places
+/// its bodies, and the hash of the file behind the link. Port of
+/// `design.setdefault("links", {})[str(cid)] = {...}`.
+fn link_component(design: &mut Value, cid: i64, path: &str, feature: i64, sha: &str) {
+    if design.get("links").is_none() {
+        design["links"] = json!({});
+    }
+    design["links"][cid.to_string()] = json!({"path": path, "feature": feature, "file_sha256": sha});
+}
+
+/// A part's saved solid as STEP text, converted once per file. Port of the geometry loop's body,
+/// memoized because a linked subassembly needs the solid of every part inside it, including the
+/// parts that have no component of their own in this design.
+fn part_step(
+    file: &str,
+    pname: &str,
+    load: &mut dyn FnMut(&str) -> Option<Vec<u8>>,
+    cache: &mut HashMap<String, Option<Vec<u8>>>,
+    steps: &mut HashMap<String, Option<String>>,
+    rep: &mut Report,
+    left_out: &mut i64,
+) -> Option<String> {
+    if let Some(hit) = steps.get(file) {
+        return hit.clone();
+    }
+    let bytes = match cache.get(file) {
+        Some(found) => found.clone(),
+        None => {
+            let got = load(file);
+            cache.insert(file.to_string(), got.clone());
+            got
+        }
+    };
+    let got = bytes.and_then(|bytes| {
+        let sw = match SwFile::from_bytes(file, &bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                rep.item("degraded", "Referenced file unreadable", pname, &e.0, "geometry_unreadable");
+                return None;
+            }
+        };
+        let (step, warnings, out) = crate::step::part_to_step(&sw, pname);
+        for w in warnings.iter().filter(|w| !w.starts_with("face ")) {
+            rep.item("info", "Notes from reading the geometry", pname, w, "geometry");
+        }
+        if out > 0 {
+            rep.item(
+                "degraded",
+                "Faces left out of the solid",
+                pname,
+                &format!("{out} faces left out; the body will be open"),
+                "faces_left_out",
+            );
+            *left_out += out as i64;
+        }
+        step
+    });
+    steps.insert(file.to_string(), got.clone());
+    got
+}
+
+/// Every part placement inside a definition, in that definition's own frame, with the hidden and
+/// suppressed instances left out. Port of `stepasm.leaf_placements`: the reference walks the design
+/// it wrote for the subassembly, this walks the subtree the top file carries, in the same order
+/// (a component's own parts as it is reached, then what it contains).
+#[allow(clippy::too_many_arguments)]
+fn collect_leaves(
+    tree: &crate::model::Tree,
+    mid: &str,
+    m: &Mat,
+    depth: usize,
+    load: &mut dyn FnMut(&str) -> Option<Vec<u8>>,
+    cache: &mut HashMap<String, Option<Vec<u8>>>,
+    steps: &mut HashMap<String, Option<String>>,
+    rep: &mut Report,
+    left_out: &mut i64,
+    out: &mut Vec<Placement>,
+) {
+    let md = match tree.get(mid) {
+        Some(x) => x.clone(),
+        None => return,
+    };
+    if depth > MAX_DEPTH || out.len() >= MAX_OCCURRENCES {
+        rep.item(
+            "degraded",
+            "Subassembly too large to place",
+            &md.name,
+            &format!("stopped after {} levels and {} placements", MAX_DEPTH, out.len()),
+            "sub_link_capped",
+        );
+        return;
+    }
+    for r in &md.refs {
+        if r.hidden || r.suppressed || !tree.has(&r.model_ref) {
+            continue;
+        }
+        let mut placed = matrix(&r.transform);
+        if !is_placement(&placed) {
+            placed = orthonormalise(&placed);
+            if !is_placement(&placed) {
+                placed = IDENTITY;
+            }
+        }
+        let at = mat_mul(m, &placed);
+        let child = match tree.get(&r.model_ref) {
+            Some(x) => x,
+            None => continue,
+        };
+        let base = crate::model::base_name(&child.file_path).to_string();
+        let is_asm = child.doc_type.eq_ignore_ascii_case("Assembly") || base.to_lowercase().ends_with(".sldasm");
+        if is_asm {
+            collect_leaves(tree, &r.model_ref, &at, depth + 1, load, cache, steps, rep, left_out, out);
+            continue;
+        }
+        let short = if child.file_path.is_empty() {
+            child.name.clone()
+        } else {
+            crate::model::document_name(&child.file_path)
+        };
+        if part_step(&base, &short, load, cache, steps, rep, left_out).is_some() {
+            // named as the reference names it: by the document, not by the instance, so the same
+            // part reads the same wherever it is placed
+            out.push(Placement { name: short, key: base, mat: at });
+        }
+    }
 }
 
 /// Every path from the root to an occurrence of component `c`, as lists of occurrence ids.

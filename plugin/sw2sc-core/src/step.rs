@@ -379,6 +379,11 @@ fn has_body(sec: &[u8]) -> bool {
 
 /// [(body name or "", transmit bytes)] for the first configuration that has geometry.
 pub fn parasolid_sources(sw: &SwFile) -> Vec<(String, Vec<u8>)> {
+    parasolid_sources_config(sw, None)
+}
+
+/// One configuration's saved solid, chosen by the `id` of a KeyWords `<Configuration>` (F-013).
+pub fn parasolid_sources_config(sw: &SwFile, config: Option<usize>) -> Vec<(String, Vec<u8>)> {
     let mut by_config: std::collections::BTreeMap<usize, Vec<(String, Vec<u8>)>> = Default::default();
     for (n, blob) in &sw.streams {
         let cfg = config_of(n);
@@ -405,7 +410,12 @@ pub fn parasolid_sources(sw: &SwFile) -> Vec<(String, Vec<u8>)> {
             }
         }
     }
-    for (_, v) in by_config {
+    let keys: Vec<usize> = match config {
+        Some(c) => vec![c],
+        None => by_config.keys().copied().collect(),
+    };
+    for key in keys {
+        let Some(v) = by_config.remove(&key) else { continue };
         let mut found: Vec<(String, Vec<u8>)> = v.into_iter().filter(|(_, s)| has_body(s)).collect();
         // where the partition holds the part's solid, the named local bodies beside it are bodies
         // as they were imported (an import feature's own)
@@ -422,8 +432,15 @@ pub fn parasolid_sources(sw: &SwFile) -> Vec<(String, Vec<u8>)> {
 /// The named bodies of `FeatureBodies/LocalBodies`, first configuration first: name -> the
 /// Parasolid transmit bytes. An imported body is kept here under its feature's name.
 pub fn local_bodies(sw: &SwFile) -> std::collections::HashMap<String, Vec<u8>> {
+    local_bodies_config(sw, None)
+}
+
+/// The named bodies of one configuration's `FeatureBodies/LocalBodies`.
+pub fn local_bodies_config(sw: &SwFile, config: Option<usize>) -> std::collections::HashMap<String, Vec<u8>> {
     let mut out = std::collections::HashMap::new();
-    let mut names: Vec<&String> = sw.streams.keys().filter(|n| n.ends_with("FeatureBodies/LocalBodies")).collect();
+    let mut names: Vec<&String> = sw.streams.keys()
+        .filter(|n| n.ends_with("FeatureBodies/LocalBodies") && config.is_none_or(|c| config_of(n) == c))
+        .collect();
     names.sort_by_key(|n| config_of(n));
     let guid = [0x23, 0x1d, 0xd5, 0x71, 0xda, 0x81, 0x48, 0xa2, 0xa8, 0x58, 0x98, 0xb2, 0x1b, 0x89, 0xef, 0x99];
     for n in names {
@@ -460,7 +477,12 @@ pub fn body_step(data: &[u8], name: &str) -> Option<String> {
 
 /// The part's solid as STEP: (text or None, warnings, faces left out).
 pub fn part_to_step(sw: &SwFile, name: &str) -> (Option<String>, Vec<String>, usize) {
-    let sources = parasolid_sources(sw);
+    part_to_step_config(sw, name, None)
+}
+
+/// One configuration's saved solid as STEP (F-013).
+pub fn part_to_step_config(sw: &SwFile, name: &str, config: Option<usize>) -> (Option<String>, Vec<String>, usize) {
+    let sources = parasolid_sources_config(sw, config);
     if sources.is_empty() {
         return (None, vec!["no Parasolid geometry found in the part".into()], 0);
     }

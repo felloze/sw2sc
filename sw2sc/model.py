@@ -89,6 +89,7 @@ class SwDocument:
     features: list[Feature]
     tree: Tree | None
     warnings: list[str]
+    config_ids: list[int] = field(default_factory=list)  # KeyWords <Configuration id>, aligned with configurations
 
 
 def _floats(s: str | None) -> list[float] | None:
@@ -190,6 +191,27 @@ def parse_keywords(xml_text: str | None) -> tuple[list[Feature], list[str], str 
     return feats, configs, material
 
 
+def parse_config_ids(xml_text: str | None) -> list[int]:
+    """The `id` of each <Configuration>, in the same order as `parse_keywords` returns names.
+    SolidWorks names that id into `Config-N-*` streams, so geometry and features can be read
+    for a configuration other than the first (F-013)."""
+    if not xml_text:
+        return []
+    try:
+        root = ET.fromstring(xml_text.encode("utf-8"))
+    except ET.ParseError:
+        return []
+    out = []
+    for e in root:
+        if _tag(e) != "Configuration":
+            continue
+        try:
+            out.append(int(e.get("id", "")))
+        except (TypeError, ValueError):
+            out.append(len(out))
+    return out
+
+
 def load(path: str) -> SwDocument:
     sw = SwFile(path)
     warnings = list(sw.warnings)
@@ -206,7 +228,9 @@ def load(path: str) -> SwDocument:
             warnings.append(f"component tree unreadable: {e}")
     elif doc_type == "ASSEMBLY":
         warnings.append("assembly has no component tree stream")
-    features, configs, material = parse_keywords(sw.xml("swXmlContents/KeyWords"))
+    keywords = sw.xml("swXmlContents/KeyWords")
+    features, configs, material = parse_keywords(keywords)
+    config_ids = parse_config_ids(keywords)
     if sw_version is None:
         fx = sw.xml("swXmlContents/Features")
         if fx:
@@ -219,7 +243,7 @@ def load(path: str) -> SwDocument:
         custom = props.from_property_set(sw.get("\x05DocumentSummaryInformation"))
     name = os.path.splitext(os.path.basename(path))[0]
     return SwDocument(path, sw.container, doc_type, name, sw_version, configs, material,
-                      custom, features, tree, warnings)
+                      custom, features, tree, warnings, config_ids)
 
 
 def basename(sw_path: str) -> str:

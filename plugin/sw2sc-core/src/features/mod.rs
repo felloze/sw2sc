@@ -18,6 +18,11 @@ use std::collections::{BTreeSet, HashMap};
 pub use read::read;
 
 pub const STREAM: &str = "Contents/Config-0-ResolvedFeatures";
+
+/// The feature stream of one SolidWorks configuration (F-013).
+pub fn stream_for(config: usize) -> String {
+    format!("Contents/Config-{config}-ResolvedFeatures")
+}
 pub const SKETCH: &str = "moProfileFeature_c";
 pub const BOSS: &str = "moExtrusion_c";
 pub const REVOLVE: &str = "moRevolution_c";

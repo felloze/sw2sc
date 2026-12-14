@@ -8,7 +8,7 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from sw2sc import geometry, model, nurbs, parasolid, roles, solidcraft, step, validate, vault, workflow, xtgeom  # noqa: E402
+from sw2sc import features, geometry, model, nurbs, parasolid, roles, solidcraft, step, validate, vault, workflow, xtgeom  # noqa: E402
 from sw2sc.swfile import SwFile  # noqa: E402
 
 
@@ -50,6 +50,75 @@ class TransformTests(unittest.TestCase):
         self.assertEqual(out[1]["sketch"], 4)
         self.assertEqual(out[2]["features"], [5])
         self.assertEqual(out[3]["features"], [5, 6])
+
+
+class LinkContractTests(unittest.TestCase):
+    def test_linked_geometry_uses_the_parent_tree(self):
+        """F-049: the same subassembly can store a different placement in its own file. A link
+        must be composed from the tree of the assembly being converted, as the embedded design is."""
+        def ref(mid, name, x, hidden=False, suppressed=False):
+            return model.Reference(mid + name, name, 1, mid, "", suppressed, hidden, False, False,
+                                   [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, x, 0, 0, 1])
+
+        def model_def(mid, kind, refs):
+            return model.ModelDef(mid, mid, "", mid + ".SLDASM" if kind == "ASSEMBLY" else mid + ".SLDPRT",
+                                  kind, None, refs)
+
+        sub = "sub"
+        part = "part"
+        top = model.Tree({"top": model_def("top", "ASSEMBLY", [ref(sub, "sub", 0.01)]),
+                          sub: model_def(sub, "ASSEMBLY", [ref(part, "part", 0.02),
+                                                            ref(part, "hidden", 0.09, hidden=True),
+                                                            ref(part, "off", 0.08, suppressed=True)]),
+                          part: model_def(part, "PART", [])}, "top")
+        own = model.Tree({sub: model_def(sub, "ASSEMBLY", [ref(part, "part", 0.05)]),
+                          part: model_def(part, "PART", [])}, sub)
+
+        class Index:
+            def find(self, path, here):
+                return path
+
+        leaves = solidcraft._tree_leaves(top, "top", Index(), "", lambda path, name: "STEP:" + name)
+        self.assertEqual([name for name, _, _ in leaves], ["part"])
+        self.assertAlmostEqual(leaves[0][2][3][0], 30.0)  # 10 mm in the parent + 20 mm inside it, in mm
+        # The subassembly's own file says 50 mm; that frame is not the one the top shows.
+        self.assertAlmostEqual(solidcraft._tree_leaves(own, sub, Index(), "",
+                                                       lambda path, name: "STEP:" + name)[0][2][3][0], 50.0)
+
+    @unittest.skipUnless(os.name == "nt", "Windows drives")
+    def test_vault_accepts_a_vault_on_another_drive(self):
+        self.assertTrue(vault._within(r"D:\project", r"D:\project\parts"))
+        self.assertFalse(vault._within(r"D:\project", r"C:\vault"))
+
+
+CONFIG_PART = os.path.join(ROOT, "plugin", "package", "sw2sc", "tests", "NC静簧.SLDPRT")
+
+
+@unittest.skipUnless(os.path.isfile(CONFIG_PART), "private multi-configuration fixture not copied")
+class ConfigurationTests(unittest.TestCase):
+    """F-007/F-013: a configuration's own id selects its saved solid and feature stream."""
+
+    def test_config_ids_select_different_solids(self):
+        d = model.load(CONFIG_PART)
+        self.assertEqual(len(d.configurations), 2)
+        self.assertEqual(d.config_ids[:2], [0, 1])
+        sw = SwFile(CONFIG_PART)
+        first = geometry.part_to_step(sw, d.name, 0)[0]
+        second = geometry.part_to_step(sw, d.name, 1)[0]
+        self.assertTrue(first and second and first != second)
+        self.assertIsNotNone(features.read(sw, 1))
+
+    def test_design_exposes_both_configurations(self):
+        names = model.load(CONFIG_PART).configurations
+        design, _rep = solidcraft.convert(CONFIG_PART, feature_tree=False)
+        self.assertEqual(validate.validate(design), [])
+        self.assertEqual(len(design["features"]), len(names))
+        self.assertEqual([f["suppressed"] for f in design["features"]], [False, True])
+        table = design["configs"]
+        self.assertEqual(table["active"], names[0])
+        self.assertEqual([r["name"] for r in table["rows"]], names)
+        self.assertEqual(table["rows"][0]["cells"], ["false"] + ["true"] * (len(names) - 1))
+        self.assertEqual([c["suppress"] for c in table["columns"]], [f["id"] for f in design["features"]])
 
 
 class NurbsTests(unittest.TestCase):

@@ -23,7 +23,7 @@ import json
 import os
 from dataclasses import dataclass, field
 
-from . import __version__, geometry, model
+from . import __version__, geometry, model, stepasm
 from .swfile import SwFile
 
 FORMAT = "solidcraft/28"  # components with metadata/properties need format 28+
@@ -162,14 +162,54 @@ def _orthonormalise(m):
     return [x + [0.0], y + [0.0], z + [0.0], m[3]]
 
 
+def _tree_leaves(tree, mid: str, index, here: str, step_for, depth: int = 0, m=None):
+    """Every part placement inside a definition, in that definition's own frame, as
+    (name, STEP text, matrix) — what `stepasm.StepAssembly.write` takes.
+
+    The transforms come from the tree of the file being converted, not from the subassembly's own
+    file: SolidWorks stores each instance where the document that shows it put it, and the two
+    disagree on real files (F-049). Hidden and suppressed instances are left out, as the geometry of
+    a linked design has always left them out."""
+    m = stepasm.IDENTITY if m is None else m
+    out = []
+    md = tree.models.get(mid)
+    if md is None or depth > MAX_DEPTH:
+        return out
+    for r in md.refs:
+        child = tree.models.get(r.model_ref)
+        if child is None or r.hidden or r.suppressed:
+            continue
+        mm = _matrix(r.transform)
+        if not _is_placement(mm):
+            mm = _orthonormalise(mm)
+            if not _is_placement(mm):
+                mm = _matrix([])
+        at = stepasm.mat_mul(m, mm)
+        found = index.find(child.file_path, here) if child.file_path else None
+        if not found:
+            continue
+        short = os.path.splitext(model.basename(found))[0] or child.name
+        if (child.doc_type or "").upper() == "ASSEMBLY" or found.lower().endswith(".sldasm"):
+            out.extend(_tree_leaves(tree, r.model_ref, index, here, step_for, depth + 1, at))
+            continue
+        text = step_for(found, short)
+        if text:
+            out.append((short, text, at))
+    return out
+
+
 def convert(path: str, search_dir: str | None = None, with_geometry: bool = True,
-            link_for=None, index: "FileIndex | None" = None, feature_tree: bool = True) -> tuple[dict, Report]:
+            link_for=None, index: "FileIndex | None" = None, feature_tree: bool = True,
+            step_cache: "dict[str, str | None] | None" = None) -> tuple[dict, Report]:
     """Convert one SolidWorks file to a SolidCraft design.
 
-    link_for(file_path) may return (path relative to the new design, SHA-256 of that design
-    file, its STEP text) for a part or a subassembly: the component then links to that design
-    file instead of owning a private copy. A linked subassembly is one component, as
-    SolidCraft's Insert Design makes it; its own structure lives in the linked design."""
+    link_for(file_path) may return (path relative to the new design, SHA-256 of that design file)
+    for a part or a subassembly: the component then links to that design file instead of owning a
+    private copy. A linked subassembly is one component, as SolidCraft's Insert Design makes it;
+    its bodies are placed by a STEP assembly of the parts under it, composed from **this file's**
+    copy of the tree, because a subassembly's own file can store the same instances elsewhere
+    (F-049). The geometry is therefore always written here, which is what `step_cache` is for: pass
+    a dict to keep one part's solid converted once across the designs of one import."""
     rep = Report(source=path)
     top = model.load(path)
     for w in top.warnings:
@@ -218,6 +258,7 @@ def convert(path: str, search_dir: str | None = None, with_geometry: bool = True
     design["metadata"] = design_meta
 
     hidden_paths: list[list[int]] = []
+    linked_subs: list[tuple[str, int, int, str]] = []  # only a tree has subassemblies to link
 
     if top.tree is None:
         # A part (or an assembly without a tree): one component placed at the origin.
@@ -258,12 +299,15 @@ def convert(path: str, search_dir: str | None = None, with_geometry: bool = True
             elif found and link_for and with_geometry and found.lower().endswith(".sldasm"):
                 linked = link_for(found)
                 if linked:
-                    rel, sha, text = linked
+                    rel, sha = linked
+                    # The feature is reserved here, in this place among the ids, and filled with the
+                    # STEP assembly of its parts once those parts have been read (below).
                     fid = nid()
                     design["features"].append({"id": fid, "name": short, "suppressed": False, "component": cid,
-                                               "type": "import", "file": rel, "step": text})
+                                               "type": "import", "file": rel, "step": ""})
                     design.setdefault("links", {})[str(cid)] = {"path": rel, "feature": fid, "file_sha256": sha}
                     linked_asm.add(mid)
+                    linked_subs.append((mid, cid, fid, short))
                     rep.stats["subassemblies_linked"] = rep.stats.get("subassemblies_linked", 0) + 1
             if d is not None:
                 m, f = _split_props(d.properties)
@@ -360,20 +404,11 @@ def convert(path: str, search_dir: str | None = None, with_geometry: bool = True
 
     if with_geometry:
         g = {"parts_with_geometry": 0, "bodies": 0, "faces": 0, "approx_faces": 0, "faces_left_out": 0}
-        for cid, (fpath, pname) in sorted(part_files.items()):
-            linked = link_for(fpath) if link_for else None
-            if linked:
-                rel, sha, text = linked
-                fid = nid()
-                design["features"].append({"id": fid, "name": pname, "suppressed": False, "component": cid,
-                                           "type": "import", "file": rel, "step": text})
-                design.setdefault("links", {})[str(cid)] = {"path": rel, "feature": fid, "file_sha256": sha}
-                g["parts_linked"] = g.get("parts_linked", 0) + 1
-                continue
-            try:
-                text, gw, st = geometry.part_to_step(SwFile(fpath), pname)
-            except Exception as e:  # corrupt geometry must not lose the structure
-                text, gw, st = None, [f"geometry unreadable: {type(e).__name__}: {e}"], {}
+        steps: "dict[str, str | None]" = step_cache if step_cache is not None else {}
+        config_rows: list[tuple[int, str, list[str]]] = []  # row id, name, cells
+        config_columns: list[dict] = []
+
+        def note_step(pname: str, gw: list[str], st: dict) -> None:
             for k in ("bodies", "faces", "approx_faces", "faces_left_out"):
                 g[k] += st.get(k, 0)
             if st.get("approx_faces"):
@@ -384,18 +419,103 @@ def convert(path: str, search_dir: str | None = None, with_geometry: bool = True
             for w in gw:
                 if not w.startswith("face "):
                     rep.warn(f"{pname}: {w}")
-            if text:
+
+        def step_for(fpath: str, pname: str) -> str | None:
+            """One part's saved solid as STEP text, read once per file: a linked subassembly needs
+            the solid of every part under it, including those with no component of their own here."""
+            if fpath in steps:
+                return steps[fpath]
+            try:
+                text, gw, st = geometry.part_to_step(SwFile(fpath), pname)
+            except Exception as e:  # corrupt geometry must not lose the structure
+                text, gw, st = None, [f"geometry unreadable: {type(e).__name__}: {e}"], {}
+            note_step(pname, gw, st)
+            steps[fpath] = text
+            return text
+
+        def part_configs(fpath: str, pname: str):
+            """Configurations of a single part with more than one saved solid (F-013). Names come
+            from KeyWords; each name's `id` selects the `Config-N-*` streams holding that solid."""
+            doc = doc_for(fpath)
+            if top.tree is not None or len(part_files) != 1 or doc is None or len(doc.configurations) < 2:
+                return None
+            ids = doc.config_ids or list(range(len(doc.configurations)))
+            variants: list[tuple[str, str]] = []
+            mapping: dict[str, int] = {}
+            for name, idx in zip(doc.configurations, ids):
+                try:
+                    text, gw, st = geometry.part_to_step(SwFile(fpath), pname, idx)
+                except Exception as e:  # an unreadable configuration keeps the first solid
+                    text, gw, st = None, [f"geometry unreadable: {type(e).__name__}: {e}"], {}
+                note_step(f"{pname} ({name})", gw, st)
+                mapping[name] = len(variants) if text else 0
+                if text:
+                    variants.append((name, text))
+            return (doc.configurations, mapping, variants) if len(variants) > 1 else None
+
+        for cid, (fpath, pname) in sorted(part_files.items()):
+            linked = link_for(fpath) if link_for else None
+            rel, sha = linked if linked else (model.basename(fpath), None)
+            configs = part_configs(fpath, pname)
+            if configs:
+                names, mapping, variants = configs
+                active = mapping.get(names[0] if names else "", 0)
+                fids: list[int] = []
+                for vi, (cname, text) in enumerate(variants):
+                    fid = nid()
+                    fids.append(fid)
+                    design["features"].append({"id": fid, "name": f"{pname} ({cname})",
+                                               "suppressed": vi != active, "component": cid,
+                                               "type": "import", "file": rel, "step": text})
+                design["configs"] = {"columns": [{"suppress": f} for f in fids],
+                                     "rows": [{"id": nid(), "name": name,
+                                               "cells": ["false" if mapping.get(name, 0) == vi else "true"
+                                                         for vi in range(len(variants))]} for name in names],
+                                     "active": names[0] if names else ""}
+                fid = fids[active]
                 g["parts_with_geometry"] += 1
-                design["features"].append({"id": nid(), "name": pname, "suppressed": False, "component": cid,
-                                           "type": "import", "file": model.basename(fpath), "step": text})
+                g["configurations"] = g.get("configurations", 0) + len(variants)
+            else:
+                text = step_for(fpath, pname)
+                if not text:
+                    continue
+                fid = nid()
+                design["features"].append({"id": fid, "name": pname, "suppressed": False, "component": cid,
+                                           "type": "import", "file": rel, "step": text})
+                g["parts_with_geometry"] += 1
+            if linked:
+                design.setdefault("links", {})[str(cid)] = {"path": rel, "feature": fid, "file_sha256": sha}
+                g["parts_linked"] = g.get("parts_linked", 0) + 1
+        for mid, cid, fid, short in linked_subs:
+            leaves = _tree_leaves(tree, mid, index, here, step_for)
+            by = next((f for f in design["features"] if f["id"] == fid), None)
+            try:
+                text = stepasm.StepAssembly(short).write(leaves) if leaves else None
+                if text is None:
+                    raise ValueError("nothing to place")
+            except ValueError as e:
+                rep.warn(f"{short}: its linked geometry was left out ({e}); the component keeps no link")
+                design["features"] = [f for f in design["features"] if f["id"] != fid]
+                design.get("links", {}).pop(str(cid), None)
+                rep.stats["subassemblies_linked"] = max(0, rep.stats.get("subassemblies_linked", 1) - 1)
+                continue
+            by["step"] = text
         rep.stats.update(g)
     else:
         rep.warn("geometry not converted (--no-geometry): components hold structure and properties only")
+    if "configs" not in design and len(top.configurations) > 1:
+        # Names without per-configuration geometry still become real SolidCraft configurations,
+        # so a person can see and activate them (F-007).
+        design["configs"] = {"columns": [],
+                             "rows": [{"id": nid(), "name": name, "cells": []} for name in top.configurations],
+                             "active": top.configurations[0]}
     if hidden_paths:
         design["visibility"] = {"hidden_occurrences": hidden_paths}
     design["next_id"] = next_id
-    if feature_tree and with_geometry and top.tree is None and part_files:
+    if feature_tree and with_geometry and top.tree is None and part_files and "configs" not in design:
         design = _feature_tree(design, top.path, top.name, rep)
+    elif feature_tree and with_geometry and "configs" in design:
+        rep.warn("the feature tree was left out: this design keeps one imported solid per configuration")
     return design, rep
 
 

@@ -31,8 +31,11 @@ def _sw_string_before(blob: bytes, end: int) -> str:
     return raw.decode("utf-16-le", "replace") if len(raw) == 2 * n else ""
 
 
-def parasolid_sources(sw: SwFile) -> list[tuple[str, bytes]]:
-    """[(body name or '', transmit bytes)] for the first configuration that has geometry."""
+def parasolid_sources(sw: SwFile, config_index: int | None = None) -> list[tuple[str, bytes]]:
+    """[(body name or '', transmit bytes)] for one configuration, or the first that has geometry.
+
+    `config_index` is the `id` of a `<Configuration>` in KeyWords, which names the `Config-N-*`
+    streams holding that configuration's saved solid (F-013)."""
     by_config: dict[int, list[tuple[str, bytes]]] = {}
     for n, blob in sw.streams.items():
         cfg = _config_of(n)
@@ -51,7 +54,10 @@ def parasolid_sources(sw: SwFile) -> list[tuple[str, bytes]]:
                     name = re.sub(r"_\d+$", "", _sw_string_before(blob, i))
                     by_config.setdefault(cfg, []).append((name, sec))
                 i = blob.find(ZLB_GUID, i + 16)
-    for cfg in sorted(by_config):
+    order = [config_index] if config_index is not None else sorted(by_config)
+    for cfg in order:
+        if cfg not in by_config:
+            continue
         found = [(nm, sec) for nm, sec in by_config[cfg] if _has_body(sec)]
         # where the partition holds the part's solid, the named local bodies beside it are bodies
         # as they were imported (an import feature's own, before the features after it)
@@ -62,12 +68,15 @@ def parasolid_sources(sw: SwFile) -> list[tuple[str, bytes]]:
     return []
 
 
-def local_bodies(sw: SwFile) -> dict:
+def local_bodies(sw: SwFile, config_index: int | None = None) -> dict:
     """The named bodies of `FeatureBodies/LocalBodies` (first configuration first): name -> the
-    Parasolid transmit bytes. An imported body is kept here under its feature's name."""
+    Parasolid transmit bytes. An imported body is kept here under its feature's name. With a
+    `config_index`, only that configuration's bodies are read."""
     out: dict = {}
     for n in sorted(sw.streams, key=_config_of):
         if not n.endswith("FeatureBodies/LocalBodies"):
+            continue
+        if config_index is not None and _config_of(n) != config_index:
             continue
         blob = sw.streams[n]
         i = blob.find(ZLB_GUID)
@@ -304,9 +313,9 @@ def _has_body(sec: bytes) -> bool:
     return len(sec) > 400 or b"(partition)" not in sec[:80]
 
 
-def part_to_step(sw: SwFile, name: str) -> tuple[str | None, list[str], dict]:
-    """(STEP text or None, warnings, stats)."""
-    sources = parasolid_sources(sw)
+def part_to_step(sw: SwFile, name: str, config_index: int | None = None) -> tuple[str | None, list[str], dict]:
+    """(STEP text or None, warnings, stats), for one configuration when one is asked for."""
+    sources = parasolid_sources(sw, config_index)
     if not sources:
         return None, ["no Parasolid geometry found in the part"], {}
     bodies: list[xtgeom.Body] = []

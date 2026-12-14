@@ -359,6 +359,22 @@ pub struct Feature {
     pub dimensions: Vec<(String, String)>,
 }
 
+/// The `id` of each `<Configuration>`, aligned with `parse_keywords` names. SolidWorks uses that
+/// id in `Config-N-*` stream names, which is how a saved solid is read for that configuration.
+pub fn parse_config_ids(xml: &str) -> Vec<usize> {
+    let elems = elements(xml);
+    let Some(root_at) = elems.iter().position(|e| e.depth == 0) else {
+        return Vec::new();
+    };
+    let root_depth = elems[root_at].depth;
+    (root_at + 1..elems.len())
+        .take_while(|k| elems[*k].depth > root_depth)
+        .filter(|k| elems[*k].depth == root_depth + 1 && elems[*k].name == "Configuration")
+        .enumerate()
+        .map(|(i, k)| elems[k].attr("id").and_then(|s| s.trim().parse().ok()).unwrap_or(i))
+        .collect()
+}
+
 /// What a document's `KeyWords` stream says: its features in creation order, its configuration
 /// names, and its material — port of `model.parse_keywords`.
 ///
@@ -557,8 +573,8 @@ mod tests {
     #[test]
     fn keywords_list_features_configurations_and_drop_the_furniture() {
         let xml = r#"<KeyWords>
-  <Configuration Name="Default" Material="steel"/>
-  <Configuration Name="Thin" Material="Material not specified"/>
+  <Configuration id="0" Name="Default" Material="steel"/>
+  <Configuration id="5" Name="Thin" Material="Material not specified"/>
   <Feature id="3" Name="Boss-Extrude" Type="Extrusion" DissectableChildren="1 2 x"><Dimension Name="D1">0.005</Dimension></Feature>
   <Feature id="2" Name="Front Plane" Type="Plane"/>
   <Feature id="9" Name="History" Type="History"/>
@@ -568,6 +584,7 @@ mod tests {
 </KeyWords>"#;
         let (feats, configs, material) = parse_keywords(xml);
         assert_eq!(configs, ["Default", "Thin"], "every configuration, in order");
+        assert_eq!(parse_config_ids(xml), [0, 5], "the id names the Config-N-* streams");
         assert_eq!(material.as_deref(), Some("steel"), "the first configuration that names one");
         let ids: Vec<i64> = feats.iter().map(|f| f.id).collect();
         assert_eq!(

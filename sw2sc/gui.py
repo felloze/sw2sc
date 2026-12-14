@@ -539,8 +539,7 @@ def make_handler(token: str, job: Job):
                     return self._json({"error": "The folder to import doesn't exist."}, 400)
                 if not dst:
                     return self._json({"error": "Choose a vault folder."}, 400)
-                a, b = os.path.abspath(src), os.path.abspath(dst)
-                if a == b or os.path.commonpath([a, b]) == a:
+                if vault._within(src, dst):
                     return self._json({"error": "The vault must be outside the folder being imported."}, 400)
                 if not body.get("confirm"):
                     why = vault.check_source(src, dst)

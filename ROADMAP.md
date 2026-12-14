@@ -21,9 +21,9 @@ different row without editing the same feature region.
 
 | Issues | Exact scope | Owner / branch | Status |
 |---|---|---|---|
-| B-028, F-038 | Resolve the shared `sgPntPntDist` loss first: 195 single-dimension-blocker and 1,434 any-part cases in the private census; verify values and references, then continue down the dimension classes | `kimi/public-dev` | In progress |
+| B-028, F-038 | Resolve the shared `sgPntPntDist` loss first: 195 single-dimension-blocker and 1,434 any-part cases in the private census; verify values and references, then continue down the dimension classes | unassigned — `kimi/public-dev` is not present locally | TBD (resume; earlier work is unreleased) |
 
-- **TBD** means available to claim. **In progress** requires an owner/branch and a current scope.
+- **TBD** means available to claim. **In progress** in this active table requires an owner/branch and a current scope; priority tables below also use `In progress (unreleased)` for work already present in the working copy.
 - Do not start work in another row's active scope. Split broad issues by record layout or operation.
 - Move a row out of the active table when its work is integrated. Leave the remaining work as TBD.
 - Record unsuccessful experiments in the working log so nobody repeats them. An interrupted or
@@ -36,14 +36,14 @@ These tasks normally change `sw2sc/features.py`, the corresponding modules under
 
 | Issues | Work still to do | Status |
 |---|---|---|
-| F-032, F-044, F-045 | Remaining fillet/chamfer selections, merged faces and full-round fillets. The wider-spaced groups are already fixed. Distinguish unread selections from kernel-rejected fillet surfaces. | TBD |
-| F-006, F-036 | General 3D sketches (`mo3DProfileFeature_c`): read points, curves and references from records. Points done for FTC 10; NIST FTC 10 now fully decoded. Curves and references done for NIST parts; remaining TBD cases. | In progress (kimi/public-dev) |
-| F-035 | Remaining extrude end conditions: through-all, up-to-next/face and offset references by version. Mid-plane type 6 is done. | TBD |
-| F-039, B-019, B-020 | Older record numbering for construction centrelines, arc centres and drifted class tags. Keep this separate from rebuild ordering. | TBD |
-| F-036, F-047 | External/derived sketch planes, sketch blocks, missing arc endpoints and centre selection. Re-rank blockers after each reader improvement. | TBD |
+| F-032, F-044, F-045 | Remaining fillet/chamfer selections, merged faces and full-round fillets. The wider-spaced groups are already fixed. Distinguish unread selections from kernel-rejected fillet surfaces. | In progress (unreleased): F-032 fillets/chamfers and F-044 relations improved; the remaining selections, merged faces and F-045 are still TBD |
+| F-006, F-036 | General 3D sketches (`mo3DProfileFeature_c`): read points, curves and references from records. Points done for FTC 10; NIST FTC 10 now fully decoded. Curves and references done for NIST parts; remaining TBD cases. | TBD (remaining cases; FTC 10 fully decoded in 0.18.0, no active branch) |
+| F-035 | Remaining extrude end conditions: up-to-next/face and offset references by version. Mid-plane, through-all both ways and offset-from-surface are already written. | In progress (unreleased): those three are done; up-to-next/face remain |
+| F-039, B-019, B-020 | Older record numbering for construction centrelines, arc centres and drifted class tags. Keep this separate from rebuild ordering. | TBD (F-039 fixed in 0.18.1; B-019 and B-020 remain) |
+| F-036, F-047 | External/derived sketch planes, sketch blocks, missing arc endpoints and centre selection. Re-rank blockers after each reader improvement. | In progress (0.17.3): F-047's region and chain records are decoded, but the missing point positions are not stored in the files; F-036 remains TBD |
 | F-034 | Curve patterns with genuinely curved paths or no saved spacing. Straight, uniformly spaced one-line paths are done; do not map other cases to linear patterns by guessing. | TBD |
 | F-034 | Split tools stored as face/surface references. The single checked `moCompProfile_c` layout is documented; most unread splits do not use it. | TBD |
-| F-034 and related classes | Other mirrors/patterns, sweeps, helical threads, combine/cavity, surfaces and sheet metal, in blocker-count order. Sheet metal is a large separate effort, not a quick reader fix. | TBD |
+| F-034 and related classes | Other mirrors/patterns, helical threads, combine/cavity, surfaces and sheet metal, in blocker-count order. Ribs, rigid body moves and the checked sweep-cut layout are already written (0.18.0/unreleased); sheet metal is a large separate effort, not a quick reader fix. | TBD (remaining classes) |
 
 Sketch text is a known limitation rather than a straightforward reader task: SolidWorks stores the
 words, size and placement but not the letter outlines. Do not promise an exact geometric match until
@@ -56,19 +56,19 @@ code and `tools/rebuild_triage.py`. Preserve every previously matching regressio
 
 | Issues | Work still to do | Status |
 |---|---|---|
-| F-006, B-021 | NIST CTC 01 (2018): the latest closest result has 0.6% extra material. Identify the island or cut that does not take using loop and feature-by-feature evidence. | TBD |
-| F-006 | NIST FTC 08: fully decoded but times out. Profile the search and prune impossible prefixes; do not call a larger timeout a fix. | TBD |
-| F-006, F-035 | NIST CTC 04: all 105 evaluated builds miss. Recheck after end-condition work, then compare holes and cuts against the saved solid. | TBD |
-| F-006 | General no-build cases: use `FACE_ID_2001`, mismatch signatures and prefix pruning for reproducible diagnoses instead of longer blind searches. Three newly decoded private fillet cases time out before a complete candidate and need prefix profiling, not a larger timeout. | TBD |
+| F-006 | NIST CTC 01 (2018): the latest closest result has 0.6% extra material. Identify the island or cut that does not take using loop and feature-by-feature evidence. | TBD (B-021's arc-bulge hole was fixed in 0.17.1; this rebuild mismatch remains) |
+| F-006 | NIST FTC 08: the 2015 save is fully decoded, but rebuilds still miss and some runs time out. Profile the search and prune impossible prefixes; do not call a larger timeout a fix. | TBD |
+| F-006, F-035 | NIST CTC 04: all 105 evaluated builds miss. Recheck after end-condition work, then compare holes and cuts against the saved solid. | TBD (offset-from-surface is done; still no match) |
+| F-006 | General no-build cases: use `FACE_ID_2001`, mismatch signatures and prefix pruning for reproducible diagnoses instead of longer blind searches. Three newly decoded private fillet cases time out before a complete candidate and need prefix profiling, not a larger timeout. | TBD (eval caching done in 0.18.0; prefix pruning remains) |
 | B-030 | Native-matching revolved geometry rejected by the read-only host's face comparison. Obtain exact non-analytic surface evidence or host support; do not relax the threshold. | TBD |
 
 ## Priority 3: operations and kernel-bound geometry
 
 | Issues | Work still to do | Status |
 |---|---|---|
-| F-046 | Draft and Move Face selections: NIST CTC 03 stops at `offset_face`; CTC 05 stops at Draft2. Angle is read (0.8594366926962348°); faces not found by geometry search. | In progress (kimi/public-dev) |
-| F-032 | Variable-radius fillets and remaining fillet surfaces, including NIST FTC 07. Radii read from KeyWords; edges need fix (edge_refs returns 1 edge instead of 8). | In progress (kimi/public-dev) |
-| F-034 | Independent Body Move/Copy copies and curved-face draft. Rigid translations/rotations are already written. | TBD |
+| F-046 | Draft and Move Face parity and rebuild matches: agree on the face source, then revisit NIST CTC 03/CTC 05. | In progress (unreleased): Python uses saved-solid face evidence, Rust marks both TBD; 0.18.0 note overstated parity. Remaining NIST failures are F-006 search, not reader proof |
+| F-032 | Variable-radius fillets and remaining fillet surfaces, including NIST FTC 07. Radii read from KeyWords; edges need fix (edge_refs returns 1 edge instead of 8). | TBD (no active branch; F-045 remains open) |
+| F-034 | Independent Body Move/Copy copies and curved-face draft. Rigid translations/rotations are already written (0.18.0). | TBD |
 | B-007, B-009, B-010, B-012, B-013 | Thread-like windings, self-intersecting tori, trimmed cones and unsupported blends: make small public reproductions and establish upstream evidence. | TBD |
 
 Do not patch around a SolidCraft kernel rejection with invented geometry. Use the open-source target
@@ -80,16 +80,17 @@ Core part conversion comes first.
 
 | Issues | Work still to do | Status |
 |---|---|---|
-| F-005 | Assemblies in the Rust plugin, then mates as joints. The current part-only runner does not cover `.sldasm`. | In progress (`feature/asm-import`): the importer opens `.sldasm` — `model.rs` (`parse_tree`, `parse_keywords`), `props.rs`, `convert_assembly` with geometry embedded per part and `_source_meta` written whole; matched against Python on two assemblies (189/189 files identical for properties, features, configurations and material; 106/106 components identical in the design, including its 2,618 feature entries). Still to do: the pre-2015 `[MS-OLEPS]` property set, linked subassemblies, Y-up (F-012), configurations beyond the first (F-007/F-013), and mates, blocked on the undecoded `Config-0-MatesList`. |
-| F-007, F-013 | Configurations and geometry beyond the first configuration. | TBD |
-| F-012 | Consistent SolidWorks Y-up to SolidCraft Z-up conversion across geometry and placements. | TBD |
+| F-005 | Mates → SolidCraft joints; assembly structure itself is already imported. | In progress (unreleased): the Rust importer opens `.sldasm` — `model.rs` (`parse_tree`, `parse_keywords`), `props.rs`, `convert_assembly` and `_source_meta` — with parts and subassemblies linked to designs named after their files (`link_subassemblies`, default on) and geometry embedded; a linked subassembly uses the parent's tree (F-049). Parity on two assemblies: 189/189 files identical for properties, features, configurations and material; 106/106 components identical, including 2,618 feature entries. Part configurations are selectable (F-007/F-013). Still to do: mates, blocked on `Config-0-MatesList`; the pre-2015 `[MS-OLEPS]` property set; and per-configuration arrangements in assemblies. |
+| F-007, F-013 | Configurations and geometry beyond the first configuration. | Parts done in 0.20.0 (unreleased): each configuration's saved solid becomes a selectable SolidCraft row. Still TBD: per-configuration occurrence suppression and arrangements in assemblies |
+| F-049 | A linked subassembly's geometry composed from the parent's tree, in Python too | Done in 0.20.0 (unreleased) |
+| F-012 | Consistent SolidWorks Y-up to SolidCraft Z-up conversion across geometry and placements. Not wanted in the plugin import: the app's global up axis is set to Y where it is used (F-012 in `ISSUES.md`) | TBD |
 | F-010, F-022, B-016 | Virtual components, linked-subassembly visibility and component visibility. | TBD |
 | F-009 | Component appearances, distinct from Parasolid body/face colours (F-014). | TBD |
 | F-017, F-018, F-024 and related issues | Upstream contributions, vault/release workflow and Windows packaging. Follow upstream PDM decisions rather than creating a competing server model. | TBD |
 
 ## Choosing between tasks
 
-**B-028 / F-038 dimension retention is the current priority over new TBD feature classes.** Use the
+**B-028 / F-038 dimension retention is the first priority to claim over new TBD feature classes.** Use the
 full dimension census to choose shared record/reference fixes; do not substitute geometry-only success.
 
 1. Prefer shared, evidence-backed reader fixes over rare one-off geometry cases.

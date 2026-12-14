@@ -1,17 +1,12 @@
 {
   "entry": "open",
-  "description": "An assembly opens as a design: components, placements and each part's saved solid. The counts are the ones `python -m sw2sc convert` gives for the same file, so this case is the Python/Rust parity gate for the assembly path. Fixture: copy an assembly and the parts it names into this folder, keeping their names.",
+  "description": "An assembly opens as a design: components, placements, and each part and subassembly linked to a design named after its own file. No counts are pinned here because this fixture is somebody's private model: check parity with `python plugin/tools/compare_assembly.py reference ASM.SLDASM OUT.json --link` and the same design written by `cargo run --example convert_asm`, compared with that tool's `compare` mode. Fixture: copy an assembly and the parts it names into this folder, keeping their names.",
   "file": "assembly.SLDASM",
   "expect": {
     "reply": {
       "format": "sw2sc.open",
       "name": "assembly",
-      "features": 26,
-      "bodies": 153,
-      "errors": 0,
-      "loss_report": {
-        "summary": "assembly: 106 components, 138 placements, 26 parts with geometry"
-      }
+      "errors": 0
     }
   }
 }
