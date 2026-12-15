@@ -10,10 +10,12 @@ wit_bindgen::generate!({ path: "wit", world: "importer-plugin" });
 use craft::plugin::types::{FieldFailure, PluginError};
 use craft::plugin::{clock, control, design, evaluate, log, source};
 use exports::craft::plugin::importer::Guest;
+use std::collections::HashMap;
+
 use serde_json::{json, Value};
 use sw2sc_core::convert::{convert_assembly, convert_part};
 use sw2sc_core::swfile::{self, SwFile};
-use sw2sc_core::verify::{check_shape_by_faces, eval_from, Eval, Evaluator};
+use sw2sc_core::verify::{check_shape_by_faces, design_key, eval_from, Eval, Evaluator};
 
 const CHUNK: usize = 1 << 20;
 /// How many referenced files one probe run asks the host for.
@@ -31,6 +33,8 @@ struct HostEvaluator {
     /// Evaluations so far: a second each at least, so the time budget runs out even where the
     /// clock reads 0 (a plugin whose clock permission wasn't granted).
     evals: std::cell::Cell<u64>,
+    /// Edges of a design already staged: a blend's candidates ask for the same prefix repeatedly.
+    edges: HashMap<u64, Option<Value>>,
     shape_failure: Option<&'static str>,
 }
 
@@ -87,7 +91,13 @@ impl Evaluator for HostEvaluator {
     }
 
     fn edges(&mut self, d: &Value) -> Option<Value> {
-        self.per_body(d, "edges")
+        let key = design_key(d);
+        if let Some(v) = self.edges.get(&key) {
+            return v.clone();
+        }
+        let v = self.per_body(d, "edges");
+        self.edges.insert(key, v.clone());
+        v
     }
 
     fn faces(&mut self, d: &Value) -> Option<Value> {
@@ -313,7 +323,7 @@ impl Guest for Importer {
             return import_assembly(&sw, &name, &file.name, opts["link_subassemblies"].as_bool().unwrap_or(true));
         }
         control::progress(0.15, "Reading the feature tree and the solid");
-        let mut ev = HostEvaluator { start_ms: clock::now(), evals: std::cell::Cell::new(0), shape_failure: None };
+        let mut ev = HostEvaluator { start_ms: clock::now(), evals: std::cell::Cell::new(0), edges: HashMap::new(), shape_failure: None };
         let (d, mut report) = convert_part(&sw, &name, &file.name, &mut ev).map_err(|e| PluginError::Unsupported(e))?;
         if let Some(reason) = ev.shape_failure {
             report.details["host_shape_check"] = json!(reason);

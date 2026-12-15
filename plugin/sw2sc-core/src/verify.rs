@@ -21,6 +21,17 @@ pub const MAX_FILLET_CHOICES: usize = 10;
 /// Seconds a part's rebuild search may take; past it the part keeps its solid.
 pub const TIME_BUDGET: f64 = 300.0;
 
+/// A design's content as a cache key: the search asks the same prefix for its edges and faces
+/// again and again while trying a blend's candidates, and each host call stages the whole design.
+pub fn design_key(d: &Value) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    if let Ok(b) = serde_json::to_vec(d) {
+        b.hash(&mut h);
+    }
+    h.finish()
+}
+
 /// What an evaluation of a design says: its total volume and area, its box, and the timeline's
 /// errors.
 #[derive(Clone, Debug, Default, PartialEq)]

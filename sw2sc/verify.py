@@ -1539,10 +1539,11 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                     axes = features.straight_pattern_directions(path, planes.get(f.path, 0)) if path else []
                 for a in axes:
                     p = {"type": "rectangular", "dir1": list(a), "count1": repr(int(pt["count1"])), "spacing1": repr(pt["spacing1"])}
-                    if pt.get("count2") and pt.get("spacing2"):
+                    c2 = int(pt.get("count2") or 1)
+                    if c2 > 1 and pt.get("spacing2"):
                         for a2 in axes:
                             if abs(sum(x * y for x, y in zip(a, a2))) < 1e-9:
-                                pats.append(dict(p, dir2=list(a2), count2=repr(int(pt["count2"])), spacing2=repr(pt["spacing2"])))
+                                pats.append(dict(p, dir2=list(a2), count2=repr(c2), spacing2=repr(pt["spacing2"])))
                     else:
                         pats.append(p)
             else:

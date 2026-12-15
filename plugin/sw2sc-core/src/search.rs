@@ -84,12 +84,7 @@ struct Ctx<'a> {
 
 /// A design's content as a cache key.
 fn dkey(d: &Value) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    if let Ok(b) = serde_json::to_vec(d) {
-        b.hash(&mut h);
-    }
-    h.finish()
+    crate::verify::design_key(d)
 }
 
 /// Python's `round(x, 6)` as a key part.
@@ -872,6 +867,10 @@ fn try_pick(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, p2: Picks, 
 
 #[allow(clippy::too_many_arguments)]
 fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, vol: Option<f64>, sink: &mut Sink) -> bool {
+    if std::env::var_os("SW2SC_TRACE").is_some() {
+        let name = sh.order.get(i).map(|f| f.name.as_str()).unwrap_or("END");
+        eprintln!("TRACE t={:.1} i={} {}", ctx.ev.now(), i, name);
+    }
     if ctx.late() {
         return false;
     }
@@ -1371,12 +1370,12 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                 };
                 let int_repr = |x: f64| format!("{}", x.trunc() as i64);
                 for a in axes.iter().copied() {
-                    let p = json!({"type": "rectangular", "dir1": a.map(|x| x as i64), "count1": int_repr(num("count1").unwrap_or(0.0)), "spacing1": repr(num("spacing1").unwrap_or(0.0))});
-                    if num("count2").is_some_and(|c| c != 0.0) && num("spacing2").is_some_and(|s| s != 0.0) {
+                    let p = json!({"type": "rectangular", "dir1": a.map(|x| round(x, 12)), "count1": int_repr(num("count1").unwrap_or(0.0)), "spacing1": repr(num("spacing1").unwrap_or(0.0))});
+                    if num("count2").is_some_and(|c| c.trunc() as i64 > 1) && num("spacing2").is_some_and(|s| s != 0.0) {
                         for a2 in axes.iter().copied() {
                             if (a[0] * a2[0] + a[1] * a2[1] + a[2] * a2[2]).abs() < 1e-9 {
                                 let mut q = p.clone();
-                                q["dir2"] = json!(a2.map(|x| x as i64));
+                                q["dir2"] = json!(a2.map(|x| round(x, 12)));
                                 q["count2"] = json!(int_repr(num("count2").unwrap()));
                                 q["spacing2"] = json!(repr(num("spacing2").unwrap()));
                                 pats.push(q);

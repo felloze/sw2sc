@@ -770,6 +770,18 @@ class FeatureClassTests(unittest.TestCase):
         self.assertFalse(features._is_fillet_class("edgeRadiusObject_c", "Chamfer"))
         self.assertTrue(features._is_fillet_class("Fillet_c", None))
 
+    def test_suobarray_dimension_array_does_not_block_rebuild(self):
+        # D1/D2 in 测试座基座.SLDPRT are suObArray dimension arrays: their records hold only
+        # display/length dimensions, no solid. They stay in the tree but must not stop rebuilding.
+        from sw2sc import verify
+        self.assertIn("suObArray", features.NO_SOLID_CLASSES)
+        sf = features.Feature("sketch", "S", 0, "moProfileFeature_c",
+                              sketch=sketch({1: (0, 0), 2: (10000, 0)}))
+        boss = features.Feature("boss", "B", 1, "moExtrusion_c", profile="S", depth_mm=1.0)
+        dim = features.Feature("absorbed", "D1", 2, "suObArray",
+                               reason="suObArray: reference geometry or annotation, no solid; not converted yet")
+        self.assertTrue(verify.fully_decoded([sf, boss, dim]))
+
 
 class EdgeOffsetTests(unittest.TestCase):
     """Offset Entities of arcs outside the sketch (a previous sketch's circle or a model edge):
@@ -1068,3 +1080,36 @@ def test_plane_record_flag_then_bare_minus_one():
     from sw2sc.features import _plane_record
     b = b"\x16\x81" + b"\x83\x80\x02\x00" + bytes(29) + b"\x01" + bytes(11) + b"\xff" * 4 + b"\x00\x8d"
     assert _plane_record(b, 0, False) == (0xFFFFFFFF, len(b) - 2)
+
+
+class SideCurveTests(unittest.TestCase):
+    """An extrusion's own moFromSktEntSurfIdRep_c record names its side faces' surface ids in
+    the profile chain's order (the closing curve first: the highest sketch curve id), which
+    gives SolidWorks' side-face numbers to sketch curve ids without guessing from adjacency."""
+
+    def _record(self, fid, values):
+        import struct
+        ref = lambda v: b"\xe7\x81\xea\x01" + struct.pack("<III", fid, 0x62d66c68, v) + b"\xee\x81\x00\x00"
+        return b"moFromSktEntSurfIdRep_c\x00\x00" + b"".join(ref(v) for v in values)
+
+    def _sketch(self):
+        sk = features.Sketch("S", 0)
+        sk.lines = [(1, 2), (2, 3), (3, 4), (4, 1)]
+        sk.curve_of = {("line", 1): "l1", ("line", 2): "l2", ("line", 3): "l3", ("line", 4): "l4"}
+        return sk
+
+    def test_surface_ids_map_to_the_closing_curve_first(self):
+        from sw2sc import sketchread
+        b = self._record(77, [1, 2, 3, 4])
+        self.assertEqual(sketchread._side_curves_of(b, 0, len(b), 77, self._sketch()),
+                         {1: "l4", 2: "l1", 3: "l2", 4: "l3"})
+
+    def test_a_list_that_is_not_1_to_n_is_not_used(self):
+        from sw2sc import sketchread
+        b = self._record(77, [1, 2, 1, 4])
+        self.assertEqual(sketchread._side_curves_of(b, 0, len(b), 77, self._sketch()), {})
+
+    def test_another_feature_id_is_not_used(self):
+        from sw2sc import sketchread
+        b = self._record(78, [1, 2, 3, 4])
+        self.assertEqual(sketchread._side_curves_of(b, 0, len(b), 77, self._sketch()), {})

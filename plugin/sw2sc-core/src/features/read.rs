@@ -15,6 +15,14 @@ use super::*;
 use crate::archive::{self, Record};
 use crate::swfile::SwFile;
 
+/// Reference geometry and annotations: kept in the tree, no solid of their own. `suObArray`
+/// (a SolidWorks dimension array, e.g. D1/D2) writes only display and length parameter records.
+const NO_SOLID: &[&str] = &[
+    "moCosmeticThread_c", "moDerivedCosmeticThread_c", "moRefAxis_c", "moRefPoint_c",
+    "moSensor_c", "moHelix_c", "moRefCurve_c", "moSketchBitmap_c", "moExtObject_c",
+    "moDatumTarget_c", "moCoordSys_c", "moFR_c", "suObArray",
+];
+
 // --- KeyWords ---------------------------------------------------------------------------------
 
 /// Python's `html.unescape` for what KeyWords holds: the XML entities and numeric references.
@@ -504,7 +512,9 @@ fn edge_refs(b: &[u8], recs: &[Record], k: Option<usize>, end: usize, fids: &Has
             i = at + 1;
             continue;
         }
-        if fd != own {
+        if fd != own && v < 0x8000 {
+            // (pattern / mirror modifier references carry a class tag after the stamp instead
+            // of a face id: the base face reference before them names the face)
             raw.push((tag, fd, v, nxt, at));
         }
         i = at + 20;
@@ -727,6 +737,174 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
 }
 
 /// One configuration's features, from its own `Contents/Config-N-ResolvedFeatures` stream (F-013).
+const SIDE_CURVES_CLASS: &[u8] = b"moFromSktEntSurfIdRep_c";
+const SIDE_CURVES_3INT: &[u8] = b"moFromSktEnt3IntSurfIdRep_c";
+
+/// The surface ids an extrusion's own `moFromSktEntSurfIdRep_c` record lists, in order: for
+/// each side face it makes from a sketch entity a 16-byte reference (tag, tag, feature id, save
+/// stamp, surface id), each followed by a 4-byte wrapper. Only when they are exactly 1..N (the
+/// profile's N entities); see the Python `_surface_ids`.
+fn surface_ids(b: &[u8], s: usize, e: usize, fid: u32) -> Option<Vec<u32>> {
+    let e = e.min(b.len());
+    let mut i = s;
+    while let Some(at) = find_in(b, SIDE_CURVES_CLASS, i, e) {
+        let mut p = at + SIDE_CURVES_CLASS.len();
+        if p + 2 > e {
+            return None;
+        }
+        if &b[p..p + 2] == b"\x00\x00" {
+            p += 2;
+        }
+        let mut vals: Vec<u32> = Vec::new();
+        while p + 20 <= e {
+            if b[p + 1] & 0x80 == 0 {
+                break;
+            }
+            let fd = u32_at(b, p + 4);
+            let v = u32_at(b, p + 12);
+            if fd != fid || v > 64 || &b[p + 18..p + 20] != b"\x00\x00" {
+                break;
+            }
+            vals.push(v);
+            p += 20;
+        }
+        if !vals.is_empty() {
+            let mut sorted = vals.clone();
+            sorted.sort_unstable();
+            if sorted == (1..=vals.len() as u32).collect::<Vec<_>>() {
+                return Some(vals);
+            }
+        }
+        i = at + 1;
+    }
+    None
+}
+
+/// The same for a cut (ICE) feature, whose own `moFromSktEnt3IntSurfIdRep_c` record lists full
+/// face references in the profile's order: the first follows the class name's two-byte pad
+/// directly, the rest are 28 bytes apart. See the Python `_surface_ids_3int`.
+fn surface_ids_3int(b: &[u8], s: usize, e: usize, fid: u32) -> Option<Vec<u32>> {
+    let e = e.min(b.len());
+    let mut i = s;
+    while let Some(at) = find_in(b, SIDE_CURVES_3INT, i, e) {
+        let mut p = at + SIDE_CURVES_3INT.len();
+        if p + 2 > e {
+            return None;
+        }
+        if &b[p..p + 2] == b"\x00\x00" {
+            p += 2;
+        }
+        let mut q = p;
+        let mut vals: Vec<u32> = Vec::new();
+        while q + 16 <= e && &b[q..q + 4] == b"\x34\x81\x37\x01" {
+            let fd = u32_at(b, q + 4);
+            let v = u32_at(b, q + 12);
+            if fd != fid || v > 64 {
+                break;
+            }
+            vals.push(v);
+            q += 28;
+        }
+        if !vals.is_empty() {
+            let mut sorted = vals.clone();
+            sorted.sort_unstable();
+            if sorted == (1..=vals.len() as u32).collect::<Vec<_>>() {
+                return Some(vals);
+            }
+        }
+        i = at + 1;
+    }
+    None
+}
+
+fn curve_ends(sk: &Sketch, name: &str) -> Option<(u32, u32)> {
+    let k: usize = name.get(1..)?.parse().ok()?;
+    match name.as_bytes().first()? {
+        b'l' if k >= 1 && k <= sk.lines.len() => Some(sk.lines[k - 1]),
+        b'a' if k >= 1 && k <= sk.arcs.len() => {
+            let (a, c, _) = sk.arcs[k - 1];
+            Some((a, c))
+        }
+        _ => None,
+    }
+}
+
+fn chain_cycle(sk: &Sketch, ordered: &[String]) -> bool {
+    let ends: Vec<Option<(u32, u32)>> = ordered.iter().map(|n| curve_ends(sk, n)).collect();
+    if ends.iter().any(Option::is_none) {
+        return true;
+    }
+    let ends: Vec<(u32, u32)> = ends.into_iter().flatten().collect();
+    for k in 0..ends.len() {
+        let (a, c) = ends[k];
+        let (u, v) = ends[(k + 1) % ends.len()];
+        if a != u && a != v && c != u && c != v {
+            return false;
+        }
+    }
+    true
+}
+
+/// An extrusion's side-face surface id -> its sketch curve id (see the Python `_side_curves_of`).
+fn side_curves_of(b: &[u8], s: usize, e: usize, fid: u32, sk: &Sketch) -> HashMap<u32, String> {
+    let Some(vals) = surface_ids(b, s, e, fid).or_else(|| surface_ids_3int(b, s, e, fid)) else { return HashMap::new() };
+    let inv: HashMap<&str, u16> = sk.curve_of.iter().map(|((_kind, cid), name)| (name.as_str(), *cid)).collect();
+    let mut region: Vec<String> = Vec::new();
+    for (kind, cid) in &sk.region {
+        if let Some(name) = sk.curve_of.get(&(kind.clone(), *cid)) {
+            if !region.contains(name) && inv.contains_key(name.as_str()) {
+                region.push(name.clone());
+            }
+        }
+    }
+    let cons: HashSet<String> = sk.construction.iter().map(|i| format!("l{}", i + 1))
+        .chain(sk.construction_arcs.iter().map(|i| format!("a{}", i + 1)))
+        .chain(sk.construction_circles.iter().map(|i| format!("c{}", i + 1)))
+        .collect();
+    let mut plain: Vec<String> = Vec::new();
+    for name in sk.curve_of.values() {
+        if !plain.contains(name) && !cons.contains(name) {
+            plain.push(name.clone());
+        }
+    }
+    for prof in [region, plain] {
+        if prof.len() != vals.len() || prof.iter().any(|c| !inv.contains_key(c.as_str())) {
+            continue;
+        }
+        let mut ordered = prof;
+        ordered.sort_by_key(|c| inv[c.as_str()]);
+        ordered.rotate_right(1);
+        if !chain_cycle(sk, &ordered) {
+            continue;
+        }
+        return ordered.into_iter().zip(vals).map(|(c, v)| (v, c)).collect();
+    }
+    HashMap::new()
+}
+
+/// Decode each extrusion's side faces from its own record: kept only where the record's list
+/// and the sketch's profile chain agree (see the Python `_side_curves`).
+fn side_curves(b: &[u8], feats: &mut [Feature], ends: &HashMap<usize, usize>) {
+    let sketches: HashMap<&str, &Sketch> =
+        feats.iter().filter(|f| f.kind == "sketch").filter_map(|f| f.sketch.as_ref().map(|s| (f.name.as_str(), s))).collect();
+    let mut maps: Vec<(usize, HashMap<u32, String>)> = Vec::new();
+    for (i, f) in feats.iter().enumerate() {
+        if (f.kind != "boss" && f.kind != "cut") || f.fid == 0 {
+            continue;
+        }
+        let Some(prof) = f.profile.as_deref() else { continue };
+        let Some(sk) = sketches.get(prof) else { continue };
+        let Some(&end) = ends.get(&f.offset) else { continue };
+        let got = side_curves_of(b, f.offset, end, f.fid, sk);
+        if !got.is_empty() {
+            maps.push((i, got));
+        }
+    }
+    for (i, got) in maps {
+        feats[i].side_curves = got;
+    }
+}
+
 pub fn read_config(sw: &SwFile, config: usize) -> Option<Vec<Feature>> {
     let stream = stream_for(config);
     let b: &[u8] = sw.streams.get(&stream)?;
@@ -977,7 +1155,7 @@ pub fn read_config(sw: &SwFile, config: usize) -> Option<Vec<Feature>> {
                 f.kind = "tbd".into();
                 f.reason = "shell's thickness not read".into();
             }
-        } else if ["moCosmeticThread_c", "moDerivedCosmeticThread_c", "moRefAxis_c", "moRefPoint_c", "moSensor_c", "moHelix_c", "moRefCurve_c", "moSketchBitmap_c", "moExtObject_c", "moDatumTarget_c", "moCoordSys_c", "moFR_c"].contains(&cls) {
+        } else if NO_SOLID.contains(&cls) {
             f = Feature::new("absorbed", nm, r.offset, cls);
             f.reason = format!("{cls}: reference geometry or annotation, no solid; not converted yet");
         } else if cls == "moCombineBodies_c" {
@@ -1299,6 +1477,10 @@ pub fn read_config(sw: &SwFile, config: usize) -> Option<Vec<Feature>> {
         }
     }
     let mut out = place_holes(out);
+    let ends: HashMap<usize, usize> = named.iter().enumerate().map(|(n, (_k, r, _nm))| {
+        (r.offset, if n + 1 < named.len() { named[n + 1].1.offset } else { b.len() })
+    }).collect();
+    side_curves(b, &mut out, &ends);
     // NOTE: the saved solid is used ONLY by the rebuild check, never to source feature geometry
     // here. The former solid-evidence passes reconstructed fillet/draft/hole/rib/surface geometry
     // from the answer; they are no longer called, and the features that needed them are TBD until
@@ -2671,6 +2853,36 @@ mod tests {
     }
 
     #[test]
+    fn side_surface_ids_map_to_the_closing_curve_first() {
+        // an extrusion's moFromSktEntSurfIdRep_c list gives side-face surface ids in the
+        // profile chain's order (closing curve, the highest sketch curve id, first)
+        let mut sk = Sketch::new("S", 0);
+        sk.lines = vec![(1, 2), (2, 3), (3, 4), (4, 1)];
+        for (cid, name) in [(1u16, "l1"), (2, "l2"), (3, "l3"), (4, "l4")] {
+            sk.curve_of.insert(("line".into(), cid), name.into());
+        }
+        let mut b = b"moFromSktEntSurfIdRep_c\x00\x00".to_vec();
+        for v in [1u32, 2, 3, 4] {
+            b.extend_from_slice(b"\xe7\x81\xea\x01");
+            b.extend_from_slice(&77u32.to_le_bytes());
+            b.extend_from_slice(&0x62d66c68u32.to_le_bytes());
+            b.extend_from_slice(&v.to_le_bytes());
+            b.extend_from_slice(b"\xee\x81\x00\x00");
+        }
+        let got = side_curves_of(&b, 0, b.len(), 77, &sk);
+        assert_eq!(got.get(&1).map(String::as_str), Some("l4"));
+        assert_eq!(got.get(&2).map(String::as_str), Some("l1"));
+        assert_eq!(got.get(&3).map(String::as_str), Some("l2"));
+        assert_eq!(got.get(&4).map(String::as_str), Some("l3"));
+        // another feature's id, or a list that is not 1..N, gives nothing
+        assert!(side_curves_of(&b, 0, b.len(), 78, &sk).is_empty());
+        let mut bad = b.clone();
+        let at = bad.len() - 20 + 12;
+        bad[at..at + 4].copy_from_slice(&1u32.to_le_bytes());
+        assert!(side_curves_of(&bad, 0, bad.len(), 77, &sk).is_empty());
+    }
+
+    #[test]
     fn localized_dissectable_extrusions_and_two_distance_chamfers_are_read() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../package/sw2sc/tests/推片二.SLDPRT");
         if !path.is_file() {
@@ -2939,6 +3151,21 @@ mod tests {
         let got = recover(&b, vec![(None, rec, "3D草图3".to_string())], kw);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].1.cls, "mo3DProfileFeature_c");
+    }
+
+    #[test]
+    fn a_dimension_array_is_kept_without_blocking_rebuild() {
+        // suObArray (D1/D2 in 测试座基座.SLDPRT) holds only display/length dimension records,
+        // no solid: kept in the tree as absorbed, not a TBD that stops the rebuild.
+        assert!(NO_SOLID.contains(&"suObArray"));
+        let mut sf = Feature::new("sketch", "S", 0, SKETCH);
+        sf.sketch = Some(test_sketch(&[(1, (0.0, 0.0)), (2, (0.01, 0.0))]));
+        let mut boss = Feature::new("boss", "B", 1, "moExtrusion_c");
+        boss.profile = Some(sf.name.clone());
+        boss.depth_mm = Some(0.001);
+        let mut d1 = Feature::new("absorbed", "D1", 2, "suObArray");
+        d1.reason = "suObArray: reference geometry or annotation, no solid; not converted yet".into();
+        assert!(crate::verify::fully_decoded(&[sf, boss, d1]));
     }
 
     #[test]

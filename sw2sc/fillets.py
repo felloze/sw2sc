@@ -22,6 +22,7 @@ MAX_SOLUTIONS = 40    # assignments kept per fillet
 BUDGET = 200_000      # matches tried per start before giving it up (no start: the part keeps its solid)
 # a face split in pieces carries `#[its neighbours]`; SolidWorks names every piece by its entity too
 _FACE = re.compile(r"F(\d+):(?:side:([A-Za-z]+\d+)(?:#\[[^\]]*\])?|(start|top|bottom|end)(?:#\[[^\]]*\])?|blend\((.*)\))$")
+_PATTERN_SUFFIX = re.compile(r"(?:@F\d+\.\d+)+$")
 
 
 def _split(name: str) -> list:
@@ -42,7 +43,9 @@ def _faces(name: str):
     or top), or a fillet's blend, named by the edge it rounds."""
     out = []
     for part in _split(name or ""):
-        m = _FACE.match(part)
+        # a face of a pattern / mirror copy carries the copy suffix (`@F7.1`): the base face is
+        # what SolidWorks' own face references name
+        m = _FACE.match(_PATTERN_SUFFIX.sub("", part))
         if not m:
             return None
         fid = int(m.group(1))
@@ -302,7 +305,23 @@ def candidates(prefix: dict, fillet, feats: list, cli: str, tmp: str, known: lis
         if sk:
             curves[f["id"]] = [c["id"] for c in sk["sketch"]["curves"] if not c.get("construction")]
     blends = {f["id"]: f["edge_names"] for f in prefix["features"] if f.get("type") == "fillet"}
-    out = solve(fillet.edges, sc, design_id, curves, known, blends, fillet.edge_ends, every)
+    # side faces whose maker's record gives the sketch curve directly (see sketchread._side_curves):
+    # bind them so the search does not have to guess between look-alike profile curves
+    decoded = {f.fid: (design_id[f.fid], f.side_curves) for f in feats
+               if getattr(f, "side_curves", None) and f.fid in design_id}
+    fixed = {}
+    for a, b in fillet.edges:
+        for ref in (a, b):
+            if ref[0] == "side" and ref[1] in decoded:
+                d, sc_of = decoded[ref[1]]
+                curve = sc_of.get(ref[2])
+                if curve:
+                    fixed[ref] = ("side", d, curve)
+    known_in = known
+    if fixed:
+        base = known or [{}]
+        known_in = [{**k, **fixed} for k in base]
+    out = solve(fillet.edges, sc, design_id, curves, known_in, blends, fillet.edge_ends, every)
     if not out and fillet.edges:
         # A referenced side face can be merged into an earlier feature's face in the rebuild
         # (SolidWorks keeps them apart, SolidCraft unites coplanar ones), so its name is gone.

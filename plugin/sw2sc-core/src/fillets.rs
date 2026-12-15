@@ -31,6 +31,11 @@ fn face_re() -> &'static Regex {
     R.get_or_init(|| Regex::new(r"^F(\d+):(?:side:([A-Za-z]+\d+)(?:#\[[^\]]*\])?|(start|top|bottom|end)(?:#\[[^\]]*\])?|blend\((.*)\))$").unwrap())
 }
 
+fn pattern_suffix() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(r"(?:@F\d+\.\d+)+$").unwrap())
+}
+
 /// An edge name's two faces: split at the `|` outside parentheses.
 fn split(name: &str) -> Vec<String> {
     let (mut parts, mut depth, mut cur) = (Vec::new(), 0i32, String::new());
@@ -50,6 +55,9 @@ fn split(name: &str) -> Vec<String> {
 pub fn faces(name: &str) -> Option<ScPair> {
     let mut out = Vec::new();
     for part in split(name) {
+        // a face of a pattern / mirror copy carries the copy suffix (`@F7.1`): the base face is
+        // what SolidWorks' own face references name
+        let part = pattern_suffix().replace(&part, "").into_owned();
         let m = face_re().captures(&part)?;
         let fid: i64 = m[1].parse().ok()?;
         out.push(if let Some(c) = m.get(2) {
@@ -369,7 +377,37 @@ pub fn candidates_full(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: 
         .filter(|f| f["type"] == "fillet")
         .map(|f| (f["id"].as_i64().unwrap_or(0), f["edge_names"].as_array().map_or(vec![], |a| a.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect())))
         .collect();
-    let mut out = solve(&fillet.edges, &sc, &design_id, &curves, known, &blends, &fillet.edge_ends, &every);
+    // side faces whose maker's record gives the sketch curve directly (see the Python): bind them
+    // so the search does not have to guess between look-alike profile curves
+    let mut fixed: Amap = HashMap::new();
+    for f in feats {
+        if f.side_curves.is_empty() {
+            continue;
+        }
+        let Some(&d) = design_id.get(&f.fid) else { continue };
+        for (a, b) in &fillet.edges {
+            for r in [a, b] {
+                if r.side {
+                    if let Some(curve) = f.side_curves.get(&r.v) {
+                        fixed.insert(*r, ("side", d, curve.clone()));
+                    }
+                }
+            }
+        }
+    }
+    let decoded: Vec<Amap> = if fixed.is_empty() {
+        Vec::new()
+    } else {
+        let mut base: Vec<Amap> = known.map(|k| k.to_vec()).unwrap_or_else(|| vec![Amap::new()]);
+        for k in base.iter_mut() {
+            for (a, b) in &fixed {
+                k.insert(*a, b.clone());
+            }
+        }
+        base
+    };
+    let known_in: Option<&[Amap]> = if decoded.is_empty() { known } else { Some(&decoded) };
+    let mut out = solve(&fillet.edges, &sc, &design_id, &curves, known_in, &blends, &fillet.edge_ends, &every);
     let mid_of = |m: &Value| -> [f64; 3] { [0, 1, 2].map(|k| m.get(k).and_then(Value::as_f64).unwrap_or(f64::NAN)) };
     let off_axis = |m: [f64; 3], p: [f64; 3], d: [f64; 3]| -> f64 {
         let w = [m[0] - p[0], m[1] - p[1], m[2] - p[2]];

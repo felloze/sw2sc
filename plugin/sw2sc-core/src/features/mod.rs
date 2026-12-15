@@ -413,6 +413,8 @@ pub struct Feature {
     pub edges: Vec<Edge>,
     /// For each edge, the two faces at its ends (they border its faces).
     pub edge_ends: Vec<Edge>,
+    /// An extrusion's side face local id -> the sketch curve id its record gives.
+    pub side_curves: HashMap<u32, String>,
     /// For each fillet / chamfer edge, the line its two flat faces meet on (point, unit direction;
     /// mm), from the part's face tags.
     pub edge_lines: Vec<Option<[[f64; 3]; 2]>>,

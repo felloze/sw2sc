@@ -42,6 +42,144 @@ def _region_curves(b: bytes, s: int, e: int, tags: dict) -> list:
     return out
 
 
+_SIDE_CURVES_CLASS = b"moFromSktEntSurfIdRep_c"
+_SIDE_CURVES_3INT = b"moFromSktEnt3IntSurfIdRep_c"
+
+
+def _surface_ids(b: bytes, s: int, e: int, fid: int) -> list | None:
+    """The surface ids an extrusion's own `moFromSktEntSurfIdRep_c` record lists, in order:
+    for each side face it makes from a sketch entity a 16-byte reference (`tag`, `tag`,
+    feature id, save stamp, surface id), each followed by a 4-byte wrapper. Returns them only
+    when they are exactly 1..N (the profile's N entities), else None."""
+    i = s
+    while True:
+        i = b.find(_SIDE_CURVES_CLASS, i, e)
+        if i < 0 or i + len(_SIDE_CURVES_CLASS) + 2 > e:
+            return None
+        p = i + len(_SIDE_CURVES_CLASS)
+        if b[p:p + 2] == b"\x00\x00":
+            p += 2
+        vals = []
+        while p + 20 <= e:
+            if not b[p + 1] & 0x80:
+                break
+            fd = struct.unpack_from("<I", b, p + 4)[0]
+            v = struct.unpack_from("<I", b, p + 12)[0]
+            if fd != fid or v > 64 or b[p + 18:p + 20] != b"\x00\x00":
+                break
+            vals.append(v)
+            p += 20
+        if vals and sorted(vals) == list(range(1, len(vals) + 1)):
+            return vals
+        i += 1
+
+
+def _surface_ids_3int(b: bytes, s: int, e: int, fid: int) -> list | None:
+    """The same for a cut (ICE) feature, whose own `moFromSktEnt3IntSurfIdRep_c` record lists
+    full face references in the profile's order: the first follows the class name without its
+    leading class tag, the rest are 28 bytes apart (each: tag, base tag, feature id, stamp,
+    surface id, next, zero). Returns only the ids exactly 1..N."""
+    i = s
+    while True:
+        i = b.find(_SIDE_CURVES_3INT, i, e)
+        if i < 0 or i + len(_SIDE_CURVES_3INT) + 2 > e:
+            return None
+        p = i + len(_SIDE_CURVES_3INT)
+        if b[p:p + 2] == b"\x00\x00":
+            p += 2
+        # the first entry's base tag follows the class name's two-byte pad directly
+        q = p
+        vals = []
+        while q + 16 <= e and b[q:q + 4] == b"\x34\x81\x37\x01":
+            fd = struct.unpack_from("<I", b, q + 4)[0]
+            v = struct.unpack_from("<I", b, q + 12)[0]
+            if fd != fid or v > 64:
+                break
+            vals.append(v)
+            q += 28
+        if vals and sorted(vals) == list(range(1, len(vals) + 1)):
+            return vals
+        i += 1
+
+
+def _curve_ends(sk, name: str):
+    """A curve's two end point ids, or None for a full circle or a curve not read."""
+    if len(name) > 1 and name[1:].isdigit():
+        k = int(name[1:])
+        if name[0] == "l" and 1 <= k <= len(sk.lines):
+            return sk.lines[k - 1]
+        if name[0] == "a" and 1 <= k <= len(sk.arcs):
+            return sk.arcs[k - 1][:2]
+    return None
+
+
+def _chain_cycle(sk, ordered: list) -> bool:
+    """Whether the curves in `ordered` form a closed chain (consecutive curves share an end;
+    curves without ends, such as circles, are not checked)."""
+    ends = [_curve_ends(sk, n) for n in ordered]
+    if any(e is None for e in ends):
+        return True
+    for k, (a, c) in enumerate(ends):
+        u, v = ends[(k + 1) % len(ends)]
+        if a not in (u, v) and c not in (u, v):
+            return False
+    return True
+
+
+def _profile_curve_ids(sk) -> list:
+    """The sketch curves the profile is made of: the file's region curves where it names them,
+    else every non-construction curve."""
+    region = []
+    for kind, cid in getattr(sk, "region", []):
+        name = sk.curve_of.get((kind, cid))
+        if name and name not in region:
+            region.append(name)
+    cons = {f"l{i + 1}" for i in sk.construction} | {f"a{i + 1}" for i in sk.construction_arcs} | {f"c{i + 1}" for i in sk.construction_circles}
+    plain = []
+    for name in sk.curve_of.values():
+        if name not in plain and name not in cons:
+            plain.append(name)
+    return [c for c in (region, plain) if c]
+
+
+def _side_curves_of(b: bytes, s: int, e: int, fid: int, sk) -> dict:
+    """An extrusion's side-face surface id -> our sketch curve id, from its record and sketch.
+
+    SolidWorks lists the side faces a sketch profile makes in the profile chain's order, from
+    the curve with the highest sketch curve id (the closing entity) and on round the loop; the
+    sketch's curve handles number the entities as they were drawn. Both are read here, and the
+    mapping is kept only when the list length matches the profile and the order is a closed
+    chain (see `_side_curves`)."""
+    vals = _surface_ids(b, s, e, fid) or _surface_ids_3int(b, s, e, fid)
+    if not vals:
+        return {}
+    inv = {name: cid for (_kind, cid), name in sk.curve_of.items()}
+    for prof in _profile_curve_ids(sk):
+        if len(prof) != len(vals) or any(c not in inv for c in prof):
+            continue
+        ordered = sorted(prof, key=lambda c: inv[c])
+        ordered = [ordered[-1]] + ordered[:-1]
+        if not _chain_cycle(sk, ordered):
+            continue
+        return {v: c for c, v in zip(ordered, vals)}
+    return {}
+
+
+def _side_curves(b: bytes, feats: list, ends: dict) -> None:
+    """Decode each extrusion's side faces from its own record (the profile chain's surface ids),
+    keeping the mapping on the feature; the fillet and chamfer edge matching uses it directly."""
+    sketches = {f.name: f.sketch for f in feats if f.kind == "sketch" and f.sketch}
+    for f in feats:
+        if f.kind not in ("boss", "cut") or not f.profile or not f.fid:
+            continue
+        sk, end = sketches.get(f.profile), ends.get(f.offset)
+        if sk is None or not end:
+            continue
+        got = _side_curves_of(b, f.offset, end, f.fid, sk)
+        if got:
+            f.side_curves = got
+
+
 def _chain_points(b: bytes, s: int, e: int) -> list:
     """The points a sketch's `moSketchChain_c` record names, in order: a `u16` count, then that
     many `u32` point ids. 196 parts write one, at the end of the sketch, and its ids are the
@@ -1174,6 +1312,12 @@ def _read_segments(b: bytes, sk: Sketch, s: int, e: int, partial: dict, old: boo
         a, c, flag = struct.unpack_from("<HHH", b, k)
         raw.append((cid, a, c, flag))
     pairs = {frozenset(ln) for ln in sk.lines} | {frozenset(ar[:2]) for ar in sk.arcs}
+    # a full circle's segment record names its rim point twice (a == c): its pair is that point
+    for ctr, r in sk.circles:
+        if ctr in sk.points:
+            for pid, q in sk.points.items():
+                if abs(math.dist(q, sk.points[ctr]) - r) <= TOL:
+                    pairs.add(frozenset((pid,)))
 
     def reading(mode):
         segs = []
@@ -1185,8 +1329,10 @@ def _read_segments(b: bytes, sk: Sketch, s: int, e: int, partial: dict, old: boo
             else:
                 segs.append((cid, a + 1, c + 1, flag))
         normal = [frozenset((a, c)) for _cid, a, c, f in segs if f == 1]
+        if not normal:
+            return None
         good = sum(1 for pr in normal if pr in pairs)
-        return (segs, good) if good >= 2 and 2 * good >= len(normal) else None
+        return (segs, good) if good >= min(2, len(normal)) and 2 * good >= len(normal) else None
 
     cands = [(mode, got) for mode in (("pos", "id") if old else ("id", "pos")) for got in [reading(mode)] if got]
     if not cands:
@@ -1973,7 +2119,9 @@ def _edge_refs(b: bytes, recs: list, k: int | None, end: int, fids: set, own: in
         if fd == own:
             if not raw:
                 own_faces.append(v)
-        else:
+        elif v < 0x8000:
+            # (pattern / mirror modifier references have a class tag in the field after the
+            # stamp instead of a face id: the base face reference before them names the face)
             raw.append((struct.unpack("<H", m.group(1))[0], fd, v, nxt, m.start()))
         i = m.start() + 20
     # its own faces: `<tag> <2 bytes> <tag> <2 bytes> <u32 own id> <u32 stamp> <u32 1, 2, 3 …>`

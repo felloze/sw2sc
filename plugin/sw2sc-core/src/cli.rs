@@ -1,26 +1,29 @@
 //! [`Evaluator`] over `solidcraft-cli`, for running the converter natively (tests, comparing
 //! with the Python). The plugin uses the host's `evaluate` interface instead.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
 use serde_json::{json, Value};
 
-use crate::verify::{eval_from, Eval, Evaluator};
+use crate::verify::{design_key, eval_from, Eval, Evaluator};
 
 pub struct CliEvaluator {
     pub cli: PathBuf,
     dir: PathBuf,
     start: Instant,
     n: u64,
+    /// Edges of a design already staged: a blend's candidates ask for the same prefix repeatedly.
+    edges: HashMap<u64, Option<Value>>,
 }
 
 impl CliEvaluator {
     pub fn new(cli: impl Into<PathBuf>) -> Self {
         let dir = std::env::temp_dir().join(format!("sw2sc-rs-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
-        CliEvaluator { cli: cli.into(), dir, start: Instant::now(), n: 0 }
+        CliEvaluator { cli: cli.into(), dir, start: Instant::now(), n: 0, edges: HashMap::new() }
     }
 
     /// SOLIDCRAFT_CLI, else the installed app's.
@@ -74,7 +77,13 @@ impl Evaluator for CliEvaluator {
     }
 
     fn edges(&mut self, design: &Value) -> Option<Value> {
-        self.per_body(design, "edges", "edges")
+        let key = design_key(design);
+        if let Some(v) = self.edges.get(&key) {
+            return v.clone();
+        }
+        let v = self.per_body(design, "edges", "edges");
+        self.edges.insert(key, v.clone());
+        v
     }
 
     fn faces(&mut self, design: &Value) -> Option<Value> {

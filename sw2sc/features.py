@@ -22,6 +22,14 @@ from . import archive
 
 STREAM = "Contents/Config-0-ResolvedFeatures"
 
+# Reference geometry and annotations: kept in the tree, no solid of their own. `suObArray`
+# (a SolidWorks dimension array, e.g. D1/D2) writes only display and length parameter records.
+NO_SOLID_CLASSES = (
+    "moCosmeticThread_c", "moDerivedCosmeticThread_c", "moRefAxis_c", "moRefPoint_c",
+    "moSensor_c", "moHelix_c", "moRefCurve_c", "moSketchBitmap_c", "moExtObject_c",
+    "moDatumTarget_c", "moCoordSys_c", "moFR_c", "suObArray",
+)
+
 
 def stream_for(config_index: int) -> str:
     """The feature stream of one SolidWorks configuration (F-013)."""
@@ -306,6 +314,7 @@ class Feature:
     sheets: list = field(default_factory=list, repr=False, compare=False)  # a surface cut's: (sheet STEP, a point on it mm) per patch
     edges: list = field(default_factory=list)  # a fillet's edges: (face, face), face = (side|end, feature id, entity|0/1)
     edge_ends: list = field(default_factory=list)  # for each edge, the two faces at its ends (they border its faces)
+    side_curves: dict = field(default_factory=dict)  # an extrusion's side face local id -> the sketch curve id its record gives
     edge_lines: list = field(default_factory=list)  # for each edge, the line its two flat faces meet on (mm), from the face tags
     round_axes: list = field(default_factory=list)  # a fillet's (chamfer's) own faces in the part's solid, where all are cylinders (cones): [point, axis, radius], mm
     draft_deg: float | None = None   # a draft's angle
@@ -397,6 +406,7 @@ def read(sw, config_index: int = 0) -> list[Feature] | None:
     unit: list = [None]  # the unit KeyWords shows lengths in (as mm), once a value has shown it
     fids = {_fid(b, r) for _k, r, _nm in named}
     rec_offsets = [x.offset for x in recs]
+    ends = {r.offset: (named[n + 1][1].offset if n + 1 < len(named) else len(b)) for n, (_k, r, _nm) in enumerate(named)}
     for n, (k, r, nm) in enumerate(named):
         # LOOP PREVENTION: stop after MAX_FEATURE_ITERATIONS if no features are being added
         _feature_iteration += 1
@@ -593,9 +603,7 @@ def read(sw, config_index: int = 0) -> list[Feature] | None:
                 f.move_mm = _kw_length(dims.get("D1"), b, r.offset, end, unit)
             if not (f.draft_deg if draft else f.move_mm):
                 f.kind, f.reason = "tbd", ("draft's angle" if draft else "move face's distance") + " not read"
-        elif r.cls in ("moCosmeticThread_c", "moDerivedCosmeticThread_c", "moRefAxis_c", "moRefPoint_c", "moSensor_c",
-                       "moHelix_c", "moRefCurve_c", "moSketchBitmap_c", "moExtObject_c", "moDatumTarget_c",
-                       "moCoordSys_c", "moFR_c"):
+        elif r.cls in NO_SOLID_CLASSES:
             # no solid: a cosmetic thread is an annotation, an axis, plane or point reference
             # geometry, an equations folder. Kept in the tree (TBD), not written, and doesn't
             # stop the part rebuilding
@@ -793,6 +801,7 @@ def read(sw, config_index: int = 0) -> list[Feature] | None:
         for fr in STANDARD_PLANES:
             first.sketch.add_plane((fr, (0.0, 0.0, 0.0)), "no plane reference: a standard plane tried")
     out = _place_holes(out)
+    _side_curves(b, out, ends)
     # NOTE: the saved solid is used ONLY by the rebuild check (verify), never to source feature
     # geometry here. The former solid-evidence passes (_correct_repeated_sketches, _edge_lines,
     # _hole_planes, _hole_point_axes, _final_planes, _ribs, _absorb_surface_inputs) reconstructed
@@ -1212,7 +1221,7 @@ from .solidevidence import (_absorb_surface_inputs, _cut_sheet, _ribs, _rib_from
 
 # the sketch readers live in sketchread.py; imported here, after this module is defined, so
 # sketchread.py can import the classes and helpers above without a cycle
-from .sketchread import (_BOSS_TYPES, _CUT_TYPES, _DIM_CLASSES, _FACE_REF, _GROUP_HEAD, _HANDLE, _KW_TYPES, _ORIGIN_NAMES, _REL_HEAD, _RESULT, _SEGMENT, _UNITS, _alternative_centres, _attachment_lines, _backed_up_arcs, _centres_from_relations, _chain_points, _class_tags, _curves_from_records, _depth, _dimension_handles, _dimensioned_circles, _edge_groups, _edge_refs, _end_type, _entities, _fid, _handle_tags_file, _kw_angle, _kw_features, _kw_length, _kw_sketch_dimensions, _link_edge_offsets, _param_value, _parameter_records, _read_dimensions, _read_relations, _read_segments, _read_sketch, _read_sketch_once, _recover, _recover_attachment_lines, _recover_axis_operands, _recover_dimension_circles, _recover_dimension_lines, _recover_radius_dimensions, _recover_relation_lines, _region_curves, _sketch_unit, _tangent_centres, select_sketch_loops, with_centres, profile_loops, revolve_axes, revolve_axis_options, _loops, _arc_ends, _inside)  # noqa: E402,F401
+from .sketchread import (_BOSS_TYPES, _CUT_TYPES, _DIM_CLASSES, _FACE_REF, _GROUP_HEAD, _HANDLE, _KW_TYPES, _ORIGIN_NAMES, _REL_HEAD, _RESULT, _SEGMENT, _UNITS, _alternative_centres, _attachment_lines, _backed_up_arcs, _centres_from_relations, _chain_points, _class_tags, _curves_from_records, _depth, _dimension_handles, _dimensioned_circles, _edge_groups, _edge_refs, _end_type, _entities, _fid, _handle_tags_file, _kw_angle, _kw_features, _kw_length, _kw_sketch_dimensions, _link_edge_offsets, _param_value, _parameter_records, _read_dimensions, _read_relations, _read_segments, _read_sketch, _read_sketch_once, _recover, _recover_attachment_lines, _recover_axis_operands, _recover_dimension_circles, _recover_dimension_lines, _recover_radius_dimensions, _recover_relation_lines, _region_curves, _side_curves, _sketch_unit, _tangent_centres, select_sketch_loops, with_centres, profile_loops, revolve_axes, revolve_axis_options, _loops, _arc_ends, _inside)  # noqa: E402,F401
 
 
 # the design writer lives in design.py; imported last, after the reader modules it

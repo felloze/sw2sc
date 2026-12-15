@@ -114,5 +114,36 @@ class UpgradedFilePositionalNumbering(unittest.TestCase):
         self.assertEqual(sk.construction, {4, 5})
 
 
+class CircleWithConstructionLines(unittest.TestCase):
+    """A sketch whose only normal curve is a circle: its construction lines are still marked
+    from their segment records, validated by the circle's rim point (a == c)."""
+
+    def setUp(self):
+        self.order = [2, 1, 3, 4, 5, 6]
+        pts = {2: (0.0125, -0.0075), 1: (0.015129838078898342, -0.006695977812012474),
+               3: (0.0125, 0.0), 4: (0.04, 0.0), 5: (0.02, 0.0), 6: (0.0175, -0.0075)}
+        self._orig = sketchread._entities
+        sketchread._entities = lambda b, s, e: [("P", pid, *pts[pid], True) for pid in self.order]
+
+    def tearDown(self):
+        sketchread._entities = self._orig
+
+    def test_construction_lines_are_marked_with_a_circle_as_the_normal_curve(self):
+        sk = Sketch("Sketch1", 0, 0)
+        sk.points = {2: (0.0125, -0.0075), 1: (0.015129838078898342, -0.006695977812012474),
+                     3: (0.0125, 0.0), 4: (0.04, 0.0), 5: (0.02, 0.0), 6: (0.0175, -0.0075)}
+        sk.lines = [(2, 3), (2, 6)]
+        sk.circles = [(2, 0.00275)]
+        b = b"".join([
+            _seg(1, 2, 0, 0),   # positions 2,0 -> ids 3,2 == line (2,3), construction
+            _seg(2, 3, 4, 0),   # positions 3,4 -> ids 4,5: a new construction line
+            _seg(3, 0, 5, 0),   # positions 0,5 -> ids 2,6 == line (2,6), construction
+            _seg(1, 1, 1, 1),   # the circle: rim point id 1 twice; its centre is point 2
+        ])
+        features._read_segments(b, sk, 0, len(b), {}, old=False)
+        self.assertEqual(sk.lines, [(2, 3), (2, 6), (4, 5)])
+        self.assertEqual(sk.construction, {0, 1, 2})
+
+
 if __name__ == "__main__":
     unittest.main()

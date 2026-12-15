@@ -1736,7 +1736,18 @@ fn read_segments(b: &[u8], sk: &mut Sketch, s: usize, e: usize, partial: &IndexM
         raw.push((cid, a, c, flag));
     }
     let key2 = |x: u32, y: u32| if x <= y { (x, y) } else { (y, x) };
-    let pairs: HashSet<(u32, u32)> = sk.lines.iter().map(|l| key2(l.0, l.1)).chain(sk.arcs.iter().map(|a| key2(a.0, a.1))).collect();
+    let mut pairs: HashSet<(u32, u32)> =
+        sk.lines.iter().map(|l| key2(l.0, l.1)).chain(sk.arcs.iter().map(|a| key2(a.0, a.1))).collect();
+    // a full circle's segment record names its rim point twice (a == c): its pair is that point
+    for &(ctr, r) in &sk.circles {
+        if let Some(&p) = sk.points.get(&ctr) {
+            for (&pid, &q) in sk.points.iter() {
+                if (hypot(q, p) - r).abs() <= TOL {
+                    pairs.insert(key2(pid, pid));
+                }
+            }
+        }
+    }
     let reading = |pos: bool| -> Option<(Vec<(u32, u32, u32, u16)>, usize)> {
         let mut segs: Vec<(u32, u32, u32, u16)> = Vec::new();
         for &(cid, a, c, flag) in &raw {
@@ -1751,8 +1762,11 @@ fn read_segments(b: &[u8], sk: &mut Sketch, s: usize, e: usize, partial: &IndexM
             }
         }
         let normal: Vec<(u32, u32)> = segs.iter().filter(|x| x.3 == 1).map(|x| key2(x.1, x.2)).collect();
+        if normal.is_empty() {
+            return None;
+        }
         let good = normal.iter().filter(|pr| pairs.contains(pr)).count();
-        (good >= 2 && 2 * good >= normal.len()).then_some((segs, good))
+        (good >= normal.len().min(2) && 2 * good >= normal.len()).then_some((segs, good))
     };
     let mut chosen: Option<(bool, Vec<(u32, u32, u32, u16)>, usize)> = None;
     for pos in if old { [true, false] } else { [false, true] } {
