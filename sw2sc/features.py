@@ -1004,6 +1004,41 @@ def _placement_from_3d(name: str, offset: int, pts: list) -> "Sketch | None":
     return sk
 
 
+def _coplanar_groups(pts: list) -> list:
+    """Split a Hole Wizard's 3D placement points into groups lying one plane each. Its sketch is
+    3D, but the holes sit on planar faces, one group per face; each group becomes a plane-based
+    placement sketch so SolidCraft's hole tool can rebuild it. Only the record's points are used:
+    no axis is read back from the part's saved solid. 10 µm tolerance."""
+    sub = lambda a, c: tuple(p - q for p, q in zip(a, c))  # noqa: E731
+    dot = lambda a, c: sum(p * q for p, q in zip(a, c))  # noqa: E731
+    cross = lambda a, c: (a[1] * c[2] - a[2] * c[1], a[2] * c[0] - a[0] * c[2], a[0] * c[1] - a[1] * c[0])  # noqa: E731
+    tol = 1e-5
+    left = list(pts)
+    groups = []
+    while left and len(groups) < 8:
+        best = None
+        n = min(len(left), 48)
+        for i in range(n):
+            for j in range(i + 1, n):
+                for k in range(j + 1, n):
+                    c = cross(sub(left[j], left[i]), sub(left[k], left[i]))
+                    l = math.sqrt(dot(c, c))
+                    if l < 1e-12:
+                        continue
+                    nrm = tuple(v / l for v in c)
+                    ids = [q for q, p in enumerate(left) if abs(dot(sub(p, left[i]), nrm)) <= tol]
+                    if len(ids) >= 3 and (best is None or len(ids) > len(best)):
+                        best = ids
+        if best is None:
+            # one or two points left: _placement_from_3d gives them axis-aligned candidates
+            groups.append(left)
+            break
+        picked = set(best)
+        groups.append([p for q, p in enumerate(left) if q in picked])
+        left = [p for q, p in enumerate(left) if q not in picked]
+    return groups
+
+
 def _hole_from_name(name: str) -> float | None:
     """A hole's diameter (mm) from the size in the name the Hole Wizard gives it, where the
     record names none: `M3 Clearance Hole1` (ISO 273 normal fit), `M3 Tapped Hole1` and
@@ -1052,8 +1087,32 @@ def _place_holes(feats: list) -> list:
         after = out[i + 1:i + 3]
         if not after or after[0].kind != "sketch" or not after[0].sketch.points:
             if after and after[0].kind == "tbd" and after[0].points3d:
-                # holes on a face that isn't a plane (a cylinder's side): the placement sketch's
-                # points stay 3D; the solid's own cylinders give each its axis (_hole_point_axes)
+                base, off, cls = after[0].name, after[0].offset, after[0].cls
+                hole_name = f.name
+                sketches = []
+                for k, group in enumerate(_coplanar_groups(after[0].points3d)):
+                    nm = base if not k else f"{base} (face {k + 1})"
+                    sk = _placement_from_3d(nm, off + k, group)
+                    if sk is not None:
+                        sketches.append((nm, sk))
+                if sketches:
+                    # a Hole Wizard's 3D placement sketch still drills on planar faces: one
+                    # coplanar group -> one placement sketch -> one hole the hole tool rebuilds.
+                    nm, sk = sketches.pop(0)
+                    out.remove(after[0])
+                    out.insert(i, Feature("sketch", nm, off, cls, sketch=sk))
+                    f.points3d, f.hole_axes, f.reason = [], [], ""
+                    f.profile = nm
+                    template = Feature(**vars(f))
+                    at = i + 2
+                    for k, (nm2, sk2) in enumerate(sketches):
+                        out.insert(at, Feature("sketch", nm2, off, cls, sketch=sk2))
+                        hf = Feature(**vars(template))
+                        hf.name, hf.profile = f"{hole_name} ({k + 2})", nm2
+                        out.insert(at + 1, hf)
+                        at += 2
+                    continue
+                # no plane group: keep the honest TBD path, axis not decoded from the record
                 f.points3d = after[0].points3d
                 after[0].kind, after[0].reason = "absorbed", ""
                 continue

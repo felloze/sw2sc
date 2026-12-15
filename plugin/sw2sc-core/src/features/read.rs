@@ -1496,6 +1496,51 @@ fn placement_from_3d(name: &str, offset: usize, pts: &[[f64; 3]]) -> Option<Sket
     Some(sk)
 }
 
+/// Split a 3D placement sketch's points into groups lying one plane each. A Hole Wizard's
+/// placement sketch is 3D, but its holes still sit on planar faces, one group per face; each
+/// group becomes a plane-based placement sketch so SolidCraft's hole tool can rebuild it. All of
+/// this comes from the record's points -- no axis is read back from the saved solid. 10 µm.
+fn coplanar_groups(pts: &[[f64; 3]]) -> Vec<Vec<[f64; 3]>> {
+    const TOL: f64 = 1e-5;
+    const MAX_GROUPS: usize = 8;
+    const SCAN: usize = 48;
+    let sub = |a: &[f64; 3], c: &[f64; 3]| [a[0] - c[0], a[1] - c[1], a[2] - c[2]];
+    let dot = |a: &[f64; 3], c: &[f64; 3]| a[0] * c[0] + a[1] * c[1] + a[2] * c[2];
+    let cross = |a: &[f64; 3], c: &[f64; 3]| [a[1] * c[2] - a[2] * c[1], a[2] * c[0] - a[0] * c[2], a[0] * c[1] - a[1] * c[0]];
+    let mut left: Vec<[f64; 3]> = pts.to_vec();
+    let mut groups: Vec<Vec<[f64; 3]>> = Vec::new();
+    while !left.is_empty() && groups.len() < MAX_GROUPS {
+        let mut best: Option<Vec<usize>> = None;
+        let n = left.len().min(SCAN);
+        for i in 0..n {
+            for j in i + 1..n {
+                for k in j + 1..n {
+                    let c = cross(&sub(&left[j], &left[i]), &sub(&left[k], &left[i]));
+                    let l = dot(&c, &c).sqrt();
+                    if l < 1e-12 {
+                        continue;
+                    }
+                    let normal = [c[0] / l, c[1] / l, c[2] / l];
+                    let ids: Vec<usize> = (0..left.len()).filter(|&q| dot(&sub(&left[q], &left[i]), &normal).abs() <= TOL).collect();
+                    if ids.len() >= 3 && best.as_ref().is_none_or(|b| ids.len() > b.len()) {
+                        best = Some(ids);
+                    }
+                }
+            }
+        }
+        let Some(ids) = best else {
+            // one or two points left: placement_from_3d gives them axis-aligned candidates
+            groups.push(std::mem::take(&mut left));
+            break;
+        };
+        let picked: HashSet<usize> = ids.into_iter().collect();
+        let group: Vec<[f64; 3]> = left.iter().enumerate().filter(|(q, _)| picked.contains(q)).map(|(_, p)| *p).collect();
+        left = left.into_iter().enumerate().filter(|(q, _)| !picked.contains(q)).map(|(_, p)| p).collect();
+        groups.push(group);
+    }
+    groups
+}
+
 fn hole_from_name(name: &str) -> Option<f64> {
     static C: OnceLock<Regex> = OnceLock::new();
     static T: OnceLock<Regex> = OnceLock::new();
@@ -2222,10 +2267,47 @@ fn place_holes(mut out: Vec<Feature>) -> Vec<Feature> {
         let after: Vec<usize> = (i + 1..(i + 3).min(out.len())).collect();
         let ok = after.first().is_some_and(|&a| out[a].kind == "sketch" && !out[a].sketch.as_ref().unwrap().points.is_empty());
         if !ok {
-            // holes on a face that isn't a plane (a cylinder's side): the placement sketch's
-            // points stay 3D; the solid's own cylinders give each its axis (hole_point_axes)
             if after.first().is_some_and(|&a| out[a].kind == "tbd" && !out[a].points3d.is_empty()) {
                 let a = after[0];
+                let base = out[a].name.clone();
+                let cls = out[a].cls.clone();
+                let off = out[a].offset;
+                let hole_name = out[i].name.clone();
+                let mut sketches: Vec<(String, Sketch)> = Vec::new();
+                for (k, group) in coplanar_groups(&out[a].points3d).into_iter().enumerate() {
+                    let nm = if k == 0 { base.clone() } else { format!("{} (face {})", base, k + 1) };
+                    if let Some(sk) = placement_from_3d(&nm, off + k, &group) {
+                        sketches.push((nm, sk));
+                    }
+                }
+                if !sketches.is_empty() {
+                    // a Hole Wizard's 3D placement sketch still drills on planar faces: one
+                    // coplanar group -> one placement sketch -> one hole the hole tool rebuilds.
+                    let first = sketches.remove(0);
+                    let mut sf = Feature::new("sketch", &first.0, off, &cls);
+                    sf.sketch = Some(first.1);
+                    out.remove(a);
+                    out.insert(i, sf); // the placement sketch goes before the hole
+                    let hi = i + 1;
+                    out[hi].points3d.clear();
+                    out[hi].hole_axes.clear();
+                    out[hi].reason = String::new();
+                    out[hi].profile = Some(first.0);
+                    let template = out[hi].clone();
+                    let mut at = hi + 1;
+                    for (k, (nm, sk)) in sketches.into_iter().enumerate() {
+                        let mut sf = Feature::new("sketch", &nm, off, &cls);
+                        sf.sketch = Some(sk);
+                        let mut hf = template.clone();
+                        hf.name = format!("{} ({})", hole_name, k + 2);
+                        hf.profile = Some(nm);
+                        out.insert(at, sf);
+                        out.insert(at + 1, hf);
+                        at += 2;
+                    }
+                    continue;
+                }
+                // no plane group: keep the honest TBD path, axis not decoded from the record
                 out[i].points3d = out[a].points3d.clone();
                 out[a].kind = "absorbed".into();
                 out[a].reason = String::new();
@@ -2857,5 +2939,28 @@ mod tests {
         let got = recover(&b, vec![(None, rec, "3D草图3".to_string())], kw);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].1.cls, "mo3DProfileFeature_c");
+    }
+
+    #[test]
+    fn a_3d_placement_sketch_splits_into_planar_holes() {
+        let pts: Vec<[f64; 3]> = vec![
+            [0.0, 0.0, 0.0], [0.013, 0.0, 0.0], [0.004, 0.009, 0.0],
+            [0.002, 0.003, 0.02], [0.012, 0.005, 0.02], [0.007, 0.011, 0.02],
+        ];
+        assert_eq!(coplanar_groups(&pts).iter().map(Vec::len).collect::<Vec<_>>(), vec![3, 3]);
+        let mut hole = Feature::new("hole", "M3 螺纹孔1", 100, HOLE);
+        hole.hole.insert("diameter".into(), json!(2.5));
+        let mut sk = Feature::new("tbd", "3D草图1", 101, "mo3DProfileFeature_c");
+        sk.points3d = pts;
+        let out = place_holes(vec![hole, sk]);
+        let holes: Vec<&Feature> = out.iter().filter(|f| f.kind == "hole").collect();
+        assert_eq!(holes.len(), 2);
+        assert!(holes.iter().all(|f| f.points3d.is_empty() && f.profile.is_some()));
+        let sketches: Vec<&Feature> = out.iter().filter(|f| f.kind == "sketch").collect();
+        assert_eq!(sketches.len(), 2);
+        assert!(sketches.iter().all(|f| f.sketch.as_ref().is_some_and(|s| !s.planes.is_empty())));
+        // a placement sketch precedes the hole that uses it
+        let i = out.iter().position(|f| f.kind == "hole").unwrap();
+        assert_eq!(out[i].profile.as_deref(), Some(out[i - 1].name.as_str()));
     }
 }

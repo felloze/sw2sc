@@ -909,6 +909,37 @@ class HoleWizardTests(unittest.TestCase):
         got = sketchread._recover(b"\x04\x80" + bytes(8), [(None, rec, "3D草图3")], kw)
         self.assertEqual([(r.offset, r.cls) for _k, r, _n in got], [(0, "mo3DProfileFeature_c")])
 
+    def test_3d_placement_points_split_into_planar_holes(self):
+        # A Hole Wizard's 3D placement sketch drills on planar faces, one group per face. Each
+        # group gets its own placement sketch so SolidCraft's hole tool rebuilds it; no axis is
+        # taken from the part's saved solid.
+        pts = [(0.0, 0.0, 0.0), (0.013, 0.0, 0.0), (0.004, 0.009, 0.0),
+               (0.002, 0.003, 0.02), (0.012, 0.005, 0.02), (0.007, 0.011, 0.02)]
+        hole = features.Feature("hole", "M3 螺纹孔1", 100, "moHoleWzd_c", hole={"diameter": 2.5})
+        sk3d = features.Feature("tbd", "3D草图1", 101, "mo3DProfileFeature_c", points3d=pts)
+        out = features._place_holes([hole, sk3d])
+        holes = [f for f in out if f.kind == "hole"]
+        self.assertEqual(len(holes), 2)
+        self.assertTrue(all(not f.points3d and f.profile for f in holes))
+        sketches = [f for f in out if f.kind == "sketch"]
+        self.assertEqual(len(sketches), 2)
+        self.assertTrue(all(f.sketch and f.sketch.planes for f in sketches))
+        emitted = [f for f in features.design("t", out, {})["features"] if f.get("type") == "hole"]
+        self.assertEqual(len(emitted), 2)
+        self.assertTrue(all(f["points"]["sketch"] for f in emitted))
+
+    def test_a_real_3d_placed_hole_is_rebuildable(self):
+        path = os.path.join(os.path.dirname(__file__), "..", "plugin", "package", "sw2sc",
+                            "tests", "上盖.SLDPRT")
+        if not os.path.isfile(path):
+            self.skipTest("sample part not on this PC")
+        from sw2sc import verify
+        from sw2sc.swfile import SwFile
+        fs = features.read(SwFile(path))
+        self.assertTrue(any(f.kind == "hole" and f.name.startswith("M3") for f in fs))
+        self.assertFalse(any("3D-placed hole" in f.reason for f in fs))
+        self.assertTrue(verify.fully_decoded(fs))
+
 
 class RealPartTests(unittest.TestCase):
     def read(self, path):
