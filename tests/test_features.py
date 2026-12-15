@@ -880,6 +880,28 @@ class EdgeOffsetTests(unittest.TestCase):
         self.assertIn("c1", {c["id"] for c in g["sketch"]["curves"]})
 
 
+class HoleWizardTests(unittest.TestCase):
+    """Hole Wizard holes as localized files store them (上模板.SLDPRT: Chinese parameter names and a
+    second hole whose record tag drifted onto another class)."""
+
+    def test_chinese_hole_parameters_are_read(self):
+        raw = (parameter_record("通孔孔直径", 0.0055) + parameter_record("通孔孔深度", 0.015)
+               + parameter_record("柱形沉头孔直径", 0.010) + parameter_record("柱形沉头孔深度", 0.0057))
+        self.assertEqual(features._hole_params(raw, 0, len(raw)),
+                         {"diameter": 5.5, "depth": 15.0, "cb_diameter": 10.0, "cb_depth": 5.7})
+
+    def test_tapped_hole_drill_parameters_are_read(self):
+        raw = parameter_record("通孔螺纹孔钻头直径", 0.005) + parameter_record("通孔螺纹孔钻头深度", 0.015)
+        self.assertEqual(features._hole_params(raw, 0, len(raw)), {"diameter": 5.0, "depth": 15.0})
+
+    def test_a_drifted_hole_wizard_record_takes_the_hole_class_from_keywords(self):
+        from sw2sc import archive, sketchread
+        rec = archive.Record(0, 1007, "moCompEdge_c", False)
+        kw = '<HoleWizard id="106" Name="M6 螺纹孔1" Dissectable="true" DissectableRoot="true"/>'
+        got = sketchread._recover(b"\x04\x80" + bytes(8), [(None, rec, "M6 螺纹孔1")], kw)
+        self.assertEqual([(r.offset, r.cls) for _k, r, _n in got], [(0, "moHoleWzd_c")])
+
+
 class RealPartTests(unittest.TestCase):
     def read(self, path):
         if not os.path.isfile(path):

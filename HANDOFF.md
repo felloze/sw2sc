@@ -7,7 +7,57 @@
 
 ---
 
-## 0. 2026-12-15 续 2：草图偏移（OFFSETEDGE）写成 SolidCraft 原生偏移
+## 0. 2026-12-15 续 3：孔向导（Hole Wizard）本地化尺寸、漂移的类 tag 与空消息（上模板.SLDPRT）
+
+- 用户报 `D:\戚书峰\TRN9\工装\动触片折弯\上模板.SLDPRT` 无法正常转换：1 个拉伸（50×50×15）+
+  4 个 M5 沉台孔（2×2 线性阵列，间距 35）+ 1 个 M6 螺纹孔（板中心，钻头 Ø5、深 15）+
+  孔螺蚊线标注。之前 `打孔尺寸(%根据)内六角圆柱头螺钉的类型1` tbd "hole's size not read"、
+  `M6 螺纹孔1` tbd "moCompEdge_c not converted yet" → 特征树重建不匹配，退回内嵌实体。
+- 根因 1：SolidWorks 简体中文的孔向导参数名没在 `_HOLE_PARAMS`/`hole_param` 里。该文件实测：
+  `通孔孔直径` 5.5、`通孔孔深度` 15、`柱形沉头孔直径` 10、`柱形沉头孔深度` 5.7（M5 沉台孔）；
+  `通孔螺纹孔钻头直径` 5.0、`通孔螺纹孔钻头深度` 15（M6 螺纹孔）。Python（features.py）与
+  Rust（features/mod.rs `hole_param`）都补了这些名字及同族常见名（锥形沉头孔直径/角度、
+  孔直径/深度、钻头角度、螺纹孔钻头直径/深度）。
+- 根因 2：一个文件里第二次出现的 Hole Wizard 特征记录类 tag 会漂移到别的类（`_class_tags`
+  用 record 序号推 tag，嵌套对象计数器与 SolidWorks 不一致）：上模板/上模垫板的 `M6 螺纹孔1`
+  被读成 `moCompEdge_c`，上模固定板 `M4 螺纹孔1` 成 `moDisplayRadialDim_c`，模柄成
+  `moFromEndSpec_c`。记录本身仍在 named 里，`_recover`/`recover` 的 KeyWords 纠正原来只覆盖
+  Extrusion/Cut，现补上：KeyWords 里 `<HoleWizard Name="…">` 同名的已有记录强制改回
+  `moHoleWzd_c`（Python sketchread.py `_recover` + Rust features/read.rs `recover`）。
+- 根因 3（插件宿主）：特征树重建成功后，插件返回的 loss report 里被吸收的草图（孔轮廓
+  草图3/草图5）`why` 为空 → report item 的 message 为 ""，宿主拒绝整份导入
+  （"at most 4096 items, each a printable message of at most 1024 characters …"）。Rust
+  `convert.rs` 的 kept 项在 why 为空时改用默认说明 `absorbed: the sketch makes no solid of its own`。
+- 结果：上模板现在 7 个特征重建并与保存实体一致：
+  `草图1 / 凸台-拉伸1 / 草图2 / 打孔尺寸…（counterbore Ø5.5 深15，沉台 Ø10×5.7）/ 阵列(线性)1
+  （seed [7]，dir1 x 2×35，dir2 z 2×35）/ 草图4 / M6 螺纹孔1（Ø5 深15，中心）`；体积/面积
+  `34530.959322908646 / 9365.336167250127`、19 面与导入实体一致，`same_shape_by_faces` True；
+  Python 与 Rust 输出的特征一致（草图1 的构造线数量仍有既有的 Rust/Python 小差异，与孔无关）。
+  插件 `plugin test`（真实宿主，重编 wasm）：该件通过（7.8 s）；`plugin check` 0 error/1 warning；
+  夹具 6 例仍 5 过（`assembly_embedded` 为 HEAD 上既有的失败）。
+- 同目录其它带孔零件修复后的读取情况（只 `features.read` 验证，未逐一端到端）：
+  上模垫板（暗销孔 Ø5.5 深5 + 2×2 阵列 + M6 Ø5 深15）、下模镶件（M5 Ø4.2 深30）、
+  底板（M5 柱形沉头孔 Ø5.5/Ø10×5.4）、模柄（M6 柱形沉头孔 Ø6.6/Ø11×9 已读出；
+  `M4 螺纹孔1` 仍 "hole's size not read"——其参数名未匹配；`moDerivedCosmeticThread_c`
+  标注仍是 tbd，可后续处理）。
+- 验证：Python 新增 `HoleWizardTests`（3 项）；Rust read.rs 新增 2 项（中文孔参数、漂移 tag
+  归位）；Python 全量 233 项仅剩既有失败 `test_same_named_part_configuration_gets_a_suppress_column`；
+  `cargo test --release -p sw2sc-core --lib` 112 项通过。
+
+本轮改动文件：
+
+```text
+sw2sc/features.py
+sw2sc/sketchread.py
+plugin/sw2sc-core/src/features/mod.rs
+plugin/sw2sc-core/src/features/read.rs
+plugin/sw2sc-core/src/convert.rs
+tests/test_features.py
+```
+
+---
+
+## 0.1 2026-12-15 续 2：草图偏移（OFFSETEDGE）写成 SolidCraft 原生偏移
 
 - 用户指出 `衔铁.SLDPRT` 的拉伸切除草图（`草图3`）在 SLDPRT 里是用 **Offset Entities（偏移）**
   画的，要求设计里也用 SolidCraft 草图的偏移，而不是两个无约束的圆。查文件：`草图3` 两圆
@@ -69,7 +119,7 @@
 
 ---
 
-## 0.1 2026-12-15 续 1：G9KC 与衔铁圆记录
+## 0.2 2026-12-15 续 1：G9KC 与衔铁圆记录
 
 - 实际在用的 G9KC 文件是 `C:\Users\Miao\Desktop\G9KC测试座.SLDPRT`（旧文档写的是另一台机器的
   `C:\Users\qishu\...`）。这个文件的特征树只有 3 个凸台、4 个倒角，没有旧文档提到的

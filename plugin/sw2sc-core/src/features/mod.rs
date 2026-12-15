@@ -75,6 +75,14 @@ pub fn hole_param(name: &str) -> Option<&'static str> {
         "Diamètre du lamage" => "cb_diameter",
         "Profondeur du lamage" => "cb_depth",
         "Angle de pointe" => "tip_angle",
+        // Chinese (SolidWorks' Simplified Chinese names; measured on 上模板.SLDPRT)
+        "通孔孔直径" | "通孔螺纹孔钻头直径" | "孔直径" | "螺纹孔钻头直径" => "diameter",
+        "通孔孔深度" | "通孔螺纹孔钻头深度" | "孔深度" | "螺纹孔钻头深度" => "depth",
+        "柱形沉头孔直径" => "cb_diameter",
+        "柱形沉头孔深度" => "cb_depth",
+        "锥形沉头孔直径" => "cs_diameter",
+        "锥形沉头孔角度" => "cs_angle",
+        "钻头角度" => "tip_angle",
         _ => return None,
     })
 }

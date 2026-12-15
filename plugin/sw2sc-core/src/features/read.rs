@@ -345,7 +345,11 @@ fn recover(b: &[u8], named: Vec<Named>, kw: &str) -> Vec<Named> {
     let mut fixed = Vec::new();
     for (k, mut r, nm) in named {
         if let Some((e, t)) = by_name.get(nm.as_str()) {
-            if (*e == "Extrusion" || *e == "Cut") && r.cls != "moCut_c" {
+            if *e == "HoleWizard" && r.cls != HOLE {
+                // a Hole Wizard hole whose record's tag drifted onto another class (the second
+                // hole of a file: 上模板's M6 螺纹孔1 read as moCompEdge_c)
+                r = Record { offset: r.offset, number: r.number, cls: HOLE.into(), new_class: r.new_class };
+            } else if (*e == "Extrusion" || *e == "Cut") && r.cls != "moCut_c" {
                 let t = t.unwrap_or("");
                 let mut want = if BOSS_TYPES.contains(&t) {
                     BOSS.to_string()
@@ -2786,5 +2790,49 @@ mod tests {
         let raw: Vec<RawRef> = [130, 174, 218, 262].into_iter().map(|o| (1, 2, 3, 4, o)).collect();
         let with_false_ref = [&[(9, 9, 9, 9, 12)], raw.as_slice()].concat();
         assert_eq!(edge_groups(&b, &with_false_ref, 0, b.len()), raw);
+    }
+
+    fn hole_param_record(name: &str, value: f64) -> Vec<u8> {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let mut v = vec![0xff, 0xfe, 0xff, units.len() as u8];
+        for u in units {
+            v.extend_from_slice(&u.to_le_bytes());
+        }
+        v.extend_from_slice(&[0u8; 8]);
+        v.extend_from_slice(&[0xff; 4]);
+        v.extend_from_slice(&[0u8; 4]);
+        v.extend_from_slice(&[0xff, 0xfe, 0xff, 0x00, 0x00, 0x00]);
+        v.extend_from_slice(&value.to_le_bytes());
+        v
+    }
+
+    #[test]
+    fn chinese_hole_wizard_parameters_are_read() {
+        let mut b = Vec::new();
+        for (n, v) in [("通孔孔直径", 0.0055), ("通孔孔深度", 0.015), ("柱形沉头孔直径", 0.010), ("柱形沉头孔深度", 0.0057)] {
+            b.extend_from_slice(&hole_param_record(n, v));
+        }
+        let h = hole_params(&b, 0, b.len());
+        assert_eq!(h.get("diameter").and_then(Value::as_f64), Some(5.5));
+        assert_eq!(h.get("depth").and_then(Value::as_f64), Some(15.0));
+        assert_eq!(h.get("cb_diameter").and_then(Value::as_f64), Some(10.0));
+        assert_eq!(h.get("cb_depth").and_then(Value::as_f64), Some(5.7));
+        let mut t = Vec::new();
+        for (n, v) in [("通孔螺纹孔钻头直径", 0.005), ("通孔螺纹孔钻头深度", 0.015)] {
+            t.extend_from_slice(&hole_param_record(n, v));
+        }
+        let h = hole_params(&t, 0, t.len());
+        assert_eq!(h.get("diameter").and_then(Value::as_f64), Some(5.0));
+        assert_eq!(h.get("depth").and_then(Value::as_f64), Some(15.0));
+    }
+
+    #[test]
+    fn a_drifted_hole_wizard_record_takes_the_hole_class_from_keywords() {
+        let b = [0x04u8, 0x80, 0, 0, 0, 0, 0, 0];
+        let rec = Record { offset: 0, number: 1007, cls: "moCompEdge_c".into(), new_class: false };
+        let kw = r#"<HoleWizard id="106" Name="M6 螺纹孔1" Dissectable="true" DissectableRoot="true"/>"#;
+        let got = recover(&b, vec![(None, rec, "M6 螺纹孔1".to_string())], kw);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1.cls, HOLE);
     }
 }

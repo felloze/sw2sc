@@ -167,6 +167,8 @@ pub fn convert_part(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evalu
         if s["status"] == "tbd" {
             rep.item("dropped", "Features not converted yet", name, why, "feature_tbd");
         } else if s["status"] == "kept" {
+            // the host refuses an empty item message: an absorbed sketch with no reason still says why
+            let why = if why.is_empty() { "absorbed: the sketch makes no solid of its own" } else { why };
             rep.item("info", "Kept in the tree, making no solid", name, why, "feature_kept");
         }
     }

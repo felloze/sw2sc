@@ -1861,11 +1861,14 @@ def _recover(b: bytes, named: list, kw: str) -> list:
     said. Returned with the rest, in stream order."""
     listed = _kw_features(kw)
     by_name = {n: (e, t) for e, n, t in listed}
-    # correct boss / cut where KeyWords says which
+    # correct boss / cut where KeyWords says which; a Hole Wizard hole whose record's tag drifted
+    # onto another class (the second hole of a file: 上模板's M6 螺纹孔1 read as moCompEdge_c)
     fixed = []
     for k, r, nm in named:
         e_t = by_name.get(nm)
-        if e_t and e_t[0] in ("Extrusion", "Cut") and r.cls not in ("moCut_c",):
+        if e_t and e_t[0] == "HoleWizard" and r.cls != HOLE:
+            r = archive.Record(r.offset, r.number, HOLE, r.new_class)
+        elif e_t and e_t[0] in ("Extrusion", "Cut") and r.cls not in ("moCut_c",):
             want = BOSS if e_t[1] in _BOSS_TYPES else CUT if e_t[1] in _CUT_TYPES else r.cls
             if want not in (BOSS, CUT):   # a drifted tag read it as something else (a fillet …)
                 want = CUT if e_t[0] == "Cut" or re.search(r"cut|вырез|enl|corte|cortar|schnitt|taglio|řez|切除", nm, re.I) else \

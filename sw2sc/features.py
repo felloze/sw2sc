@@ -157,7 +157,14 @@ _HOLE_PARAMS = {"Hole Dia.": "diameter", "Thru Hole Dia.": "diameter", "Tap Dril
                 "Profondeur du perçage": "depth", "Profondeur du perçage jusqu'au prochain": "depth",
                 "Diamètre du fraisage entrant": "cs_diameter", "Angle du fraisage entrant": "cs_angle",
                 "Diamètre du lamage": "cb_diameter", "Profondeur du lamage": "cb_depth",
-                "Angle de pointe": "tip_angle"}
+                "Angle de pointe": "tip_angle",
+                # Chinese (SolidWorks' Simplified Chinese names; measured on 上模板.SLDPRT)
+                "通孔孔直径": "diameter", "通孔孔深度": "depth",
+                "柱形沉头孔直径": "cb_diameter", "柱形沉头孔深度": "cb_depth",
+                "锥形沉头孔直径": "cs_diameter", "锥形沉头孔角度": "cs_angle",
+                "通孔螺纹孔钻头直径": "diameter", "通孔螺纹孔钻头深度": "depth",
+                "孔直径": "diameter", "孔深度": "depth", "钻头角度": "tip_angle",
+                "螺纹孔钻头直径": "diameter", "螺纹孔钻头深度": "depth"}
 CUT = "moICE_c"
 IMPORTED = {"moBaseBody_c", "moRefSurface_c", "moMirrorStock_c", "moMBimport_c", "moSplitBody_c"}  # a body (or surface) imported, or a mirror of another part file: no tree here
 # Named records that are not features: folders, parameters, dimensions, handles and helper data.
