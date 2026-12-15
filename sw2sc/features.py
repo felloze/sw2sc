@@ -593,8 +593,9 @@ def read(sw, config_index: int = 0) -> list[Feature] | None:
                 f.move_mm = _kw_length(dims.get("D1"), b, r.offset, end, unit)
             if not (f.draft_deg if draft else f.move_mm):
                 f.kind, f.reason = "tbd", ("draft's angle" if draft else "move face's distance") + " not read"
-        elif r.cls in ("moCosmeticThread_c", "moRefAxis_c", "moRefPoint_c", "moSensor_c", "moHelix_c", "moRefCurve_c",
-                       "moSketchBitmap_c", "moExtObject_c", "moDatumTarget_c", "moCoordSys_c", "moFR_c"):
+        elif r.cls in ("moCosmeticThread_c", "moDerivedCosmeticThread_c", "moRefAxis_c", "moRefPoint_c", "moSensor_c",
+                       "moHelix_c", "moRefCurve_c", "moSketchBitmap_c", "moExtObject_c", "moDatumTarget_c",
+                       "moCoordSys_c", "moFR_c"):
             # no solid: a cosmetic thread is an annotation, an axis, plane or point reference
             # geometry, an equations folder. Kept in the tree (TBD), not written, and doesn't
             # stop the part rebuilding

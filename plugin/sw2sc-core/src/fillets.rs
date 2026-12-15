@@ -444,13 +444,32 @@ pub fn candidates_full(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: 
             have.insert((fc.0 .0, fc.0 .1));
             have.insert((fc.1 .0, fc.1 .1));
         }
+        // an edge whose referenced feature has no face in the body built so far (a feature
+        // that cuts nothing, 模柄's 凸台-拉伸2) cannot be picked: leave it out and solve the rest
+        let edges_use: Vec<Edge> = fillet
+            .edges
+            .iter()
+            .filter(|(a, b)| {
+                [a, b].iter().all(|r| design_id.get(&r.fid).is_none_or(|d| have.contains(&(r.kind(), *d))))
+            })
+            .cloned()
+            .collect();
+        if edges_use.len() < fillet.edges.len() && !edges_use.is_empty() {
+            let ends_use: Vec<Edge> = if fillet.edge_ends.len() == fillet.edges.len() {
+                fillet.edge_ends.iter().zip(&fillet.edges).filter(|(_e, pair)| edges_use.contains(pair)).map(|(e, _)| *e).collect()
+            } else {
+                vec![]
+            };
+            out = solve(&edges_use, &sc, &design_id, &curves, known, &blends, &ends_use, &every);
+        }
+        let pool_edges: Vec<Edge> = if out.is_empty() { edges_use.clone() } else { Vec::new() };
         let design_id2 = &design_id;
         let known = |r: &FaceRef| -> Option<i64> {
             design_id2.get(&r.fid).copied().filter(|d| have.contains(&(r.kind(), *d)))
         };
         let mut pools: Vec<Vec<(Value, String)>> = Vec::new();
         let mut possible = true;
-        for (a, b) in &fillet.edges {
+        for (a, b) in &pool_edges {
             let (ka, kb) = (known(a), known(b));
             let mut got: Vec<(Value, String)> = Vec::new();
             for (fc, mid, name) in &sc {

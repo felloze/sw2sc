@@ -1692,29 +1692,28 @@ fn find_point_mark(b: &[u8], lo: usize, hi: usize) -> Option<usize> {
     None
 }
 
-/// Construction lines, from the sketch's segment records (see the Python for the layout). Used
-/// only when at least half of a sketch's normal records, and at least two, give the ends of a
-/// line or arc already read.
+/// Construction lines, from the sketch's segment records (see the Python for the layout). The
+/// references number points by file age (F-039): `point id - 1` in 2015+ files, positions in the
+/// point-record list in pre-2015 ones. A file upgraded from pre-2015 keeps the old numbering in
+/// the sketches it already had even though its stream now has the modern start number, so both
+/// readings are tried per sketch and the one matching more of the edges already read wins (ties
+/// go to the file age's). Used only when at least half of a sketch's normal records, and at least
+/// two, give the ends of a line or arc already read.
 fn read_segments(b: &[u8], sk: &mut Sketch, s: usize, e: usize, partial: &IndexMap<u16, Vec<u32>>, old: bool) {
-    // pre-2015 (F-039): the two references are positions in the point-record list, not `id - 1`.
-    let pos2id: Option<Vec<Option<u32>>> = if old {
-        let pts: Vec<u32> = entities(b, s, e)
-            .into_iter()
-            .filter_map(|x| if let Ent::P(id, ..) = x { Some(id) } else { None })
-            .collect();
-        let mut first: HashMap<u32, usize> = HashMap::new();
-        for (n, &id) in pts.iter().enumerate() {
-            first.entry(id).or_insert(n);
-        }
-        Some(
-            (0..pts.len())
-                .map(|n| if pts[n] != 0xFFFF_FFFF && first[&pts[n]] == n { Some(pts[n]) } else { None })
-                .collect(),
-        )
-    } else {
-        None
-    };
-    let mut segs: Vec<(u32, u32, u32, u16)> = Vec::new();
+    // pre-2015 numbering: positions in the point-record list; an id written twice (its first
+    // record is the sketch's point) maps only from its first position.
+    let pts: Vec<u32> = entities(b, s, e)
+        .into_iter()
+        .filter_map(|x| if let Ent::P(id, ..) = x { Some(id) } else { None })
+        .collect();
+    let mut first: HashMap<u32, usize> = HashMap::new();
+    for (n, &id) in pts.iter().enumerate() {
+        first.entry(id).or_insert(n);
+    }
+    let pos2id: Vec<Option<u32>> = (0..pts.len())
+        .map(|n| if pts[n] != 0xFFFF_FFFF && first[&pts[n]] == n { Some(pts[n]) } else { None })
+        .collect();
+    let mut raw: Vec<(u32, u32, u32, u16)> = Vec::new();
     let mut from = s;
     while let Some(i) = find_in(b, &[0xff, 0xff, 0x1f, 0x00], from, e) {
         from = i + 1;
@@ -1733,25 +1732,38 @@ fn read_segments(b: &[u8], sk: &mut Sketch, s: usize, e: usize, partial: &IndexM
         if k + 6 > b.len() {
             continue;
         }
-        let (a, c, flag) = (u16_at(b, k) as usize, u16_at(b, k + 2) as usize, u16_at(b, k + 4));
-        if let Some(p2i) = &pos2id {
-            if a >= p2i.len() || c >= p2i.len() {
-                continue;
-            }
-            let (Some(pa), Some(pc)) = (p2i[a], p2i[c]) else { continue };
-            segs.push((cid, pa, pc, flag));
-        } else {
-            segs.push((cid, a as u32 + 1, c as u32 + 1, flag));
-        }
+        let (a, c, flag) = (u16_at(b, k) as u32, u16_at(b, k + 2) as u32, u16_at(b, k + 4));
+        raw.push((cid, a, c, flag));
     }
     let key2 = |x: u32, y: u32| if x <= y { (x, y) } else { (y, x) };
     let pairs: HashSet<(u32, u32)> = sk.lines.iter().map(|l| key2(l.0, l.1)).chain(sk.arcs.iter().map(|a| key2(a.0, a.1))).collect();
-    let normal: Vec<(u32, u32)> = segs.iter().filter(|x| x.3 == 1).map(|x| key2(x.1, x.2)).collect();
-    let good = normal.iter().filter(|pr| pairs.contains(pr)).count();
-    if good < 2 || 2 * good < normal.len() {
-        return;
+    let reading = |pos: bool| -> Option<(Vec<(u32, u32, u32, u16)>, usize)> {
+        let mut segs: Vec<(u32, u32, u32, u16)> = Vec::new();
+        for &(cid, a, c, flag) in &raw {
+            if pos {
+                if a as usize >= pos2id.len() || c as usize >= pos2id.len() {
+                    continue;
+                }
+                let (Some(pa), Some(pc)) = (pos2id[a as usize], pos2id[c as usize]) else { continue };
+                segs.push((cid, pa, pc, flag));
+            } else {
+                segs.push((cid, a + 1, c + 1, flag));
+            }
+        }
+        let normal: Vec<(u32, u32)> = segs.iter().filter(|x| x.3 == 1).map(|x| key2(x.1, x.2)).collect();
+        let good = normal.iter().filter(|pr| pairs.contains(pr)).count();
+        (good >= 2 && 2 * good >= normal.len()).then_some((segs, good))
+    };
+    let mut chosen: Option<(bool, Vec<(u32, u32, u32, u16)>, usize)> = None;
+    for pos in if old { [true, false] } else { [false, true] } {
+        if let Some((segs, good)) = reading(pos) {
+            if chosen.as_ref().map_or(true, |c| good > c.2) {
+                chosen = Some((pos, segs, good));
+            }
+        }
     }
-    if pos2id.is_some() {
+    let Some((pos_mode, segs, _good)) = chosen else { return };
+    if pos_mode {
         // pre-2015: match a record to an already-read line by its end points, not its curve id
         // (segment and point-handle curve ids are numbered apart here).
         let mut by_pair: HashMap<(u32, u32), usize> =
@@ -3151,6 +3163,24 @@ mod segment_tests {
         assert!(sk.lines.contains(&(1, 4)), "centreline ids 1,4 (id-1 scheme) should be read");
         let n = sk.lines.iter().position(|l| *l == (1, 4)).unwrap();
         assert!(sk.construction.contains(&n));
+    }
+
+    #[test]
+    fn upgraded_file_positional_numbering_is_still_read() {
+        // a pre-2015 sketch in a 2015+ stream (上模板.SLDPRT's 草图1): the records keep positions
+        let mut b = Vec::new();
+        for id in [10u32, 20, 30, 40, 50] {
+            b.extend(point(id));
+        }
+        for r in [seg(1, 0, 1, 1), seg(2, 1, 2, 1), seg(3, 2, 0, 1), seg(4, 0, 1, 0), seg(5, 3, 4, 0)] {
+            b.extend(r);
+        }
+        let mut sk = triangle();
+        read_segments(&b, &mut sk, 0, b.len(), &IndexMap::new(), false);
+        assert!(sk.lines.contains(&(40, 50)), "centreline 40->50 should be read");
+        let mut cons: Vec<(u32, u32)> = sk.construction.iter().map(|&n| sk.lines[n]).collect();
+        cons.sort();
+        assert_eq!(cons, vec![(10, 20), (40, 50)]);
     }
 }
 

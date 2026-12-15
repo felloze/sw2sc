@@ -309,10 +309,16 @@ fn kw_features(kw: &str) -> Vec<(String, String, Option<String>)> {
         let (e, rest) = (&c[1], &c[2]);
         let Some(n) = n_re.captures(rest) else { continue };
         let name = unescape(&n[1]);
-        if e == "Sketch" && ((!rest.contains(r#"Dissectable="true""#) && !rest.contains(r#"Type="Sketch""#)) || ORIGIN_NAMES.contains(&name.as_str())) {
+        let typ = t_re.captures(rest).map(|t| unescape(&t[1]));
+        if e == "Sketch"
+            && ((!rest.contains(r#"Dissectable="true""#)
+                && typ.as_deref() != Some("Sketch")
+                && !typ.as_deref().unwrap_or("").to_uppercase().contains("3D"))
+                || ORIGIN_NAMES.contains(&name.as_str()))
+        {
             continue;
         }
-        out.push((e.to_string(), name, t_re.captures(rest).map(|t| unescape(&t[1]))));
+        out.push((e.to_string(), name, typ));
     }
     out
 }
@@ -349,6 +355,13 @@ fn recover(b: &[u8], named: Vec<Named>, kw: &str) -> Vec<Named> {
                 // a Hole Wizard hole whose record's tag drifted onto another class (the second
                 // hole of a file: 上模板's M6 螺纹孔1 read as moCompEdge_c)
                 r = Record { offset: r.offset, number: r.number, cls: HOLE.into(), new_class: r.new_class };
+            } else if *e == "Sketch" && r.cls != SKETCH && r.cls != "mo3DProfileFeature_c" {
+                // a sketch whose record's tag drifted onto another class (模柄's 3D草图3 read
+                // as moHoleWzd_c, the second hole's tag)
+                let want = if t.unwrap_or("").to_uppercase().contains("3D") { "mo3DProfileFeature_c" } else { SKETCH };
+                if r.cls != want {
+                    r = Record { offset: r.offset, number: r.number, cls: want.into(), new_class: r.new_class };
+                }
             } else if (*e == "Extrusion" || *e == "Cut") && r.cls != "moCut_c" {
                 let t = t.unwrap_or("");
                 let mut want = if BOSS_TYPES.contains(&t) {
@@ -399,7 +412,7 @@ fn recover(b: &[u8], named: Vec<Named>, kw: &str) -> Vec<Named> {
         let t = t.as_deref();
         let cls: Option<String> = match (e.as_str(), t) {
             ("HoleWizard", _) => Some(HOLE.into()),
-            ("Sketch", _) => Some(SKETCH.into()),
+            ("Sketch", _) => Some(if t.unwrap_or("").to_uppercase().contains("3D") { "mo3DProfileFeature_c" } else { SKETCH }.into()),
             ("Extrusion", Some(t)) if BOSS_TYPES.contains(&t) => Some(BOSS.into()),
             ("Extrusion", Some(t)) if CUT_TYPES.contains(&t) => Some(CUT.into()),
             (_, Some(t)) => learned
@@ -964,7 +977,7 @@ pub fn read_config(sw: &SwFile, config: usize) -> Option<Vec<Feature>> {
                 f.kind = "tbd".into();
                 f.reason = "shell's thickness not read".into();
             }
-        } else if ["moCosmeticThread_c", "moRefAxis_c", "moRefPoint_c", "moSensor_c", "moHelix_c", "moRefCurve_c", "moSketchBitmap_c", "moExtObject_c", "moDatumTarget_c", "moCoordSys_c", "moFR_c"].contains(&cls) {
+        } else if ["moCosmeticThread_c", "moDerivedCosmeticThread_c", "moRefAxis_c", "moRefPoint_c", "moSensor_c", "moHelix_c", "moRefCurve_c", "moSketchBitmap_c", "moExtObject_c", "moDatumTarget_c", "moCoordSys_c", "moFR_c"].contains(&cls) {
             f = Feature::new("absorbed", nm, r.offset, cls);
             f.reason = format!("{cls}: reference geometry or annotation, no solid; not converted yet");
         } else if cls == "moCombineBodies_c" {
@@ -2834,5 +2847,15 @@ mod tests {
         let got = recover(&b, vec![(None, rec, "M6 螺纹孔1".to_string())], kw);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].1.cls, HOLE);
+    }
+
+    #[test]
+    fn a_drifted_3d_sketch_keeps_its_sketch_class_from_keywords() {
+        let b = [0x04u8, 0x80, 0, 0, 0, 0, 0, 0];
+        let rec = Record { offset: 0, number: 1224, cls: HOLE.into(), new_class: false };
+        let kw = r#"<Sketch id="110" Name="3D草图3" Type="3D草图"><Dimension Name="D1">15</Dimension></Sketch>"#;
+        let got = recover(&b, vec![(None, rec, "3D草图3".to_string())], kw);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1.cls, "mo3DProfileFeature_c");
     }
 }

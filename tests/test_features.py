@@ -901,6 +901,14 @@ class HoleWizardTests(unittest.TestCase):
         got = sketchread._recover(b"\x04\x80" + bytes(8), [(None, rec, "M6 螺纹孔1")], kw)
         self.assertEqual([(r.offset, r.cls) for _k, r, _n in got], [(0, "moHoleWzd_c")])
 
+    def test_a_drifted_3d_sketch_keeps_its_sketch_class_from_keywords(self):
+        # 模柄.SLDPRT: the 3D placement sketch of the second hole read as the hole's class
+        from sw2sc import archive, sketchread
+        rec = archive.Record(0, 1224, "moHoleWzd_c", False)
+        kw = '<Sketch id="110" Name="3D草图3" Type="3D草图"><Dimension Name="D1">15</Dimension></Sketch>'
+        got = sketchread._recover(b"\x04\x80" + bytes(8), [(None, rec, "3D草图3")], kw)
+        self.assertEqual([(r.offset, r.cls) for _k, r, _n in got], [(0, "mo3DProfileFeature_c")])
+
 
 class RealPartTests(unittest.TestCase):
     def read(self, path):

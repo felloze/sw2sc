@@ -43,16 +43,49 @@
 - 验证：Python 新增 `HoleWizardTests`（3 项）；Rust read.rs 新增 2 项（中文孔参数、漂移 tag
   归位）；Python 全量 233 项仅剩既有失败 `test_same_named_part_configuration_gets_a_suppress_column`；
   `cargo test --release -p sw2sc-core --lib` 112 项通过。
+- 续 4（草图1 中心线被写成实线）：上模板是旧版本升级到 2015+ 流的文件，`草图1` 的 segment
+  记录仍用旧版“点记录位置”编号（0..6），而流已是新版起始号；原实现按文件年龄只试一种编号，
+  新版流用 `id-1` 解不到位置 5/6，两条中心线没有被标成 construction，被当成实线切断 50×50
+  轮廓（SolidCraft 警告“由 l1, l2, l4, l3 围成的轮廓现在被另一条曲线切断”）。Python
+  `_read_segments` 与 Rust `read_segments` 现在每个草图都同时尝试两种编号、取匹配到已读边更
+  多的一种（平手按文件年龄）；上模板 `草图1` 的 l5/l6 现为 construction，插件产物同步重建
+  7 个特征并通过 `plugin test`（7.2 s）。Python 与 Rust 各加一条升级流用例（续 3 记录中
+  “Rust/Python 构造线数量差异”即根因于此）。
+- 续 5（`模柄.SLDPRT` 重建失败）：该件保存实体只是一个 Ø20×30 圆柱 + M6 沉台通孔 + 两端 1 mm
+  倒角；`凸台-拉伸2`（Ø40×10）、`M4 螺纹孔1`（3D草图3 点 (0,0,-15) 在体外）与 `阵列(圆周)1`
+  对保存实体都没有作用。根因有多层：
+  1. 第二个孔的 3D 定位草图 `3D草图3` 记录类 tag 漂成 `moHoleWzd_c`，`_recover`/`recover` 只
+     纠正 Extrusion/HoleWizard，没有把 KeyWords 里的 `<Sketch Type="3D草图">` 纠正回
+     `mo3DProfileFeature_c`；于是 `M4 螺纹孔1` 的尺寸读不到（"hole's size not read"），
+     `3D草图3` 反被当成孔。现已按 KeyWords 的 Sketch（含 3D 类型）纠正漂移的草图类。
+  2. `孔螺蚊线2/3/4` 的 `moDerivedCosmeticThread_c` 不在 absorbed 注解表里，保持 tbd；已补。
+  3. 重建搜索：`reachable` 的 `first_scale` 哨兵写反（无 scale 特征时 `i < len(order)` 恒真，
+     体积剪枝全部失效），导致错误方向分支（如 `凸台-拉伸2` 当切除挖掉 2800 mm³）耗尽 300 s
+     预算；已改为仅在存在 scale 且位于其前时才跳过。另允许“对实体无作用”的拉伸/孔走不变分支
+     （模柄的 `凸台-拉伸2`、`M4 螺纹孔1` 与只阵列它们的圆周阵列），并按离参考体积远近排序候选。
+  4. `倒角2` 的边引用有 4 条：2 条在外圆柱两端（feature 80），另 2 条引用不产生任何面的
+     `凸台-拉伸2`（feature 105）侧面；`fillets.candidates` 因此返回空（用户怀疑的“倒角问题”
+     实际是引用里含不存在的面，不是倒角参数）。现在会丢掉引用特征在已建实体中没有任何面的边，
+     用剩余 2 条边求解，正好匹配保存实体的两个圆锥面。
+  结果：`模柄.SLDPRT` 现在 10 个特征重建并与保存实体一致（体积 7790.291、面积 3115.078、
+  8 面，`same_shape` True）；Python 转换 10.8 s，`plugin test` 3.1 s 通过并采用特征树。SolidCraft
+  截图里的 “5 seam edges added to faces that wind around their surface” 只是回退到导入实体时对
+  STEP 曲面接缝的修复提示，与倒角无关；重建成功后不再走该回退。
 
 本轮改动文件：
 
 ```text
 sw2sc/features.py
 sw2sc/sketchread.py
+sw2sc/verify.py
+sw2sc/fillets.py
 plugin/sw2sc-core/src/features/mod.rs
 plugin/sw2sc-core/src/features/read.rs
 plugin/sw2sc-core/src/convert.rs
+plugin/sw2sc-core/src/search.rs
+plugin/sw2sc-core/src/fillets.rs
 tests/test_features.py
+tests/test_segments.py
 ```
 
 ---

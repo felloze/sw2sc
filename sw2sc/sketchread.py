@@ -1140,24 +1140,24 @@ def _read_segments(b: bytes, sk: Sketch, s: int, e: int, partial: dict, old: boo
     bytes) the start and end point reference and a flag, 0 for construction geometry.
     A construction line whose ends are points on no curve (a centre rectangle's diagonals) has
     no handles in its points, so it is only found here; one already read is marked.
-    The two references number points differently by file age (F-039). In 2015+ files they are
-    `point id - 1`; in pre-2015 files (`old`) they are positions in the sketch's point-record
-    list, the same numbering the curve records use (see `_entities`). Checked on several pre-2015
-    sketches: every normal record then names a line already read from the point handles, and the
-    construction records name real centrelines. Either way a sketch's records are used only when
-    at least half of its normal records, and at least two, give the ends of a line or arc already
-    read, so a misread numbering reads nothing rather than inventing geometry."""
-    pos2id = None
-    if old:
-        # pre-2015: the references are positions in the point-record list; an id written twice
-        # (its first record is the sketch's point) maps only from its first position.
-        pts = [x for x in _entities(b, s, e) if x[0] == "P"]
-        first: dict = {}
-        for n, x in enumerate(pts):
-            first.setdefault(x[1], n)
-        pos2id = [pts[n][1] if pts[n][1] != 0xFFFFFFFF and first[pts[n][1]] == n else None
-                  for n in range(len(pts))]
-    segs = []
+    The two references number points by file age (F-039): in 2015+ files they are `point id - 1`;
+    in pre-2015 files they are positions in the sketch's point-record list, the same numbering
+    the curve records use (see `_entities`). A file upgraded from pre-2015 SolidWorks keeps the
+    old numbering in the sketches it already had even though its stream now has the modern start
+    number (上模板.SLDPRT's 草图1: its centre lines' references sit at positions 133..136), so
+    both readings are tried per sketch and the one matching more of the edges already read wins
+    (ties go to the file age's). Either way a sketch's records are used only when at least half
+    of its normal records, and at least two, give the ends of a line or arc already read, so a
+    misread numbering reads nothing rather than inventing geometry."""
+    # pre-2015 numbering: positions in the point-record list; an id written twice (its first
+    # record is the sketch's point) maps only from its first position.
+    pts = [x for x in _entities(b, s, e) if x[0] == "P"]
+    first: dict = {}
+    for n, x in enumerate(pts):
+        first.setdefault(x[1], n)
+    pos2id = [pts[n][1] if pts[n][1] != 0xFFFFFFFF and first[pts[n][1]] == n else None
+              for n in range(len(pts))]
+    raw = []
     for m in _SEGMENT.finditer(b, s, e):
         i = m.start()
         if i < s + 4:
@@ -1172,18 +1172,27 @@ def _read_segments(b: bytes, sk: Sketch, s: int, e: int, partial: dict, old: boo
         if k + 6 > len(b):
             continue
         a, c, flag = struct.unpack_from("<HHH", b, k)
-        if pos2id is not None:
-            if a >= len(pos2id) or c >= len(pos2id) or pos2id[a] is None or pos2id[c] is None:
-                continue
-            segs.append((cid, pos2id[a], pos2id[c], flag))
-        else:
-            segs.append((cid, a + 1, c + 1, flag))
+        raw.append((cid, a, c, flag))
     pairs = {frozenset(ln) for ln in sk.lines} | {frozenset(ar[:2]) for ar in sk.arcs}
-    normal = [frozenset((a, c)) for _cid, a, c, f in segs if f == 1]
-    good = sum(1 for pr in normal if pr in pairs)
-    if good < 2 or 2 * good < len(normal):
+
+    def reading(mode):
+        segs = []
+        for cid, a, c, flag in raw:
+            if mode == "pos":
+                if a >= len(pos2id) or c >= len(pos2id) or pos2id[a] is None or pos2id[c] is None:
+                    continue
+                segs.append((cid, pos2id[a], pos2id[c], flag))
+            else:
+                segs.append((cid, a + 1, c + 1, flag))
+        normal = [frozenset((a, c)) for _cid, a, c, f in segs if f == 1]
+        good = sum(1 for pr in normal if pr in pairs)
+        return (segs, good) if good >= 2 and 2 * good >= len(normal) else None
+
+    cands = [(mode, got) for mode in (("pos", "id") if old else ("id", "pos")) for got in [reading(mode)] if got]
+    if not cands:
         return
-    if pos2id is not None:
+    mode, (segs, _good) = max(cands, key=lambda c: c[1][1])
+    if mode == "pos":
         # pre-2015: a segment record's curve id and a point handle's curve id are numbered apart,
         # so a record is matched to an already-read line by its end points, not its id.
         by_pair = {frozenset(ln): n for n, ln in enumerate(sk.lines)}
@@ -1841,10 +1850,12 @@ def _kw_features(kw: str) -> list:
         if not n:
             continue
         name = html.unescape(n.group(1))
-        # a sketch: the user's (Dissectable), not the origin KeyWords lists among them
-        if e == "Sketch" and (('Dissectable="true"' not in rest and 'Type="Sketch"' not in rest) or name in _ORIGIN_NAMES):
+        typ = html.unescape(t.group(1)) if t else None
+        # a sketch: the user's (Dissectable, or a 3D sketch), not the origin KeyWords lists among them
+        if e == "Sketch" and (('Dissectable="true"' not in rest and typ != "Sketch" and "3D" not in (typ or "").upper())
+                              or name in _ORIGIN_NAMES):
             continue
-        out.append((e, name, html.unescape(t.group(1)) if t else None))
+        out.append((e, name, typ))
     return out
 
 
@@ -1868,6 +1879,12 @@ def _recover(b: bytes, named: list, kw: str) -> list:
         e_t = by_name.get(nm)
         if e_t and e_t[0] == "HoleWizard" and r.cls != HOLE:
             r = archive.Record(r.offset, r.number, HOLE, r.new_class)
+        elif e_t and e_t[0] == "Sketch" and r.cls not in (SKETCH, "mo3DProfileFeature_c"):
+            # a sketch whose record's tag drifted onto another class (模柄's 3D草图3 read as
+            # moHoleWzd_c, the second hole's tag)
+            want = "mo3DProfileFeature_c" if "3D" in (e_t[1] or "").upper() else SKETCH
+            if r.cls != want:
+                r = archive.Record(r.offset, r.number, want, r.new_class)
         elif e_t and e_t[0] in ("Extrusion", "Cut") and r.cls not in ("moCut_c",):
             want = BOSS if e_t[1] in _BOSS_TYPES else CUT if e_t[1] in _CUT_TYPES else r.cls
             if want not in (BOSS, CUT):   # a drifted tag read it as something else (a fillet …)
@@ -1891,7 +1908,7 @@ def _recover(b: bytes, named: list, kw: str) -> list:
         if e == "HoleWizard":
             cls = HOLE
         elif e == "Sketch":
-            cls = SKETCH
+            cls = "mo3DProfileFeature_c" if "3D" in (t or "").upper() else SKETCH
         elif e == "Extrusion" and t in _BOSS_TYPES:
             cls = BOSS
         elif e == "Extrusion" and t in _CUT_TYPES:

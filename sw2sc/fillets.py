@@ -312,8 +312,17 @@ def candidates(prefix: dict, fillet, feats: list, cli: str, tmp: str, known: lis
         for fc, _m, _n in sc:
             for face in fc:
                 has.add((face[0], face[1]))
+        # an edge whose referenced feature has no face in the body built so far (a feature
+        # that cuts nothing, 模柄's 凸台-拉伸2) cannot be picked: leave it out and solve the rest
+        edges_use = fillet.edges
+        keep = [i for i, (a, b) in enumerate(fillet.edges)
+                if all(design_id.get(r[1]) is None or (r[0], design_id[r[1]]) in has for r in (a, b))]
+        if keep and len(keep) < len(edges_use):
+            edges_use = [edges_use[i] for i in keep]
+            ends_use = [fillet.edge_ends[i] for i in keep] if len(fillet.edge_ends) == len(fillet.edges) else []
+            out = solve(edges_use, sc, design_id, curves, known, blends, ends_use, every)
         pools = []
-        for a, b in fillet.edges:
+        for a, b in ([] if out else edges_use):
             def match(ref, face):
                 d = design_id.get(ref[1])
                 return d is not None and face[1] == d and face[0] == ref[0]

@@ -803,17 +803,54 @@ def _search(name, feats, extr, revs, sk_list, options, rev_opts, path, cli, ref,
     one_set = [tuple(options[0] for _ in extr)]
     # each sketch's planes, those that put its points inside the part's box first (a sketch on a
     # face of the part lies on the part; a cut's outline may reach past it, so it only orders)
-    def outside(f, k):
-        if not ref or not ref.get("lo"):
-            return 0
-        (x, y, _n), t = f.sketch.planes[k][0], f.sketch.planes[k][1]
-        tol = REL * max(max(h - lo for lo, h in zip(ref["lo"], ref["hi"])), 1.0) + 1e-6
-        n_out = 0
-        for u, v in f.sketch.points.values():
+    hole_sketches = {f.profile for f in feats if f.kind == "hole" and f.profile}
+
+    def local_points(f):
+        """The sketch's own sample points (its points, circle outlines and arc midpoints)."""
+        out = list(f.sketch.points.values())
+        for c, r in f.sketch.circles:
+            if c in f.sketch.points:
+                cu, cv = f.sketch.points[c]
+                out.extend((cu + r * math.cos(2 * math.pi * k / 16), cv + r * math.sin(2 * math.pi * k / 16)) for k in range(16))
+        for a, b, c in f.sketch.arcs:
+            if a in f.sketch.points and b in f.sketch.points and c in f.sketch.points:
+                (ax, ay), (bx, by), (cx, cy) = f.sketch.points[a], f.sketch.points[b], f.sketch.points[c]
+                out.append(((ax + bx + cx) / 3, (ay + by + cy) / 3))
+        return out
+
+    def plane_score(f, k):
+        (x, y, n), t = f.sketch.planes[k][0], f.sketch.planes[k][1]
+        tol = REL * max(max(h - lo for lo, h in zip(ref["lo"], ref["hi"])), 1.0) + 1e-6 if ref and ref.get("lo") else 0.0
+        out_dist = 0.0
+        wpts = []
+        for u, v in local_points(f):
             w = [(t[i] + u * x[i] + v * y[i]) * 1000 for i in range(3)]
-            n_out += any(w[i] < ref["lo"][i] - tol or w[i] > ref["hi"][i] + tol for i in range(3))
-        return n_out
-    plane_orders = [sorted(range(len(f.sketch.planes)), key=lambda k, f=f: outside(f, k)) for f in sk_list]
+            wpts.append(w)
+            if ref and ref.get("lo"):
+                out_dist += sum(max(ref["lo"][i] - w[i], 0.0, w[i] - ref["hi"][i]) for i in range(3))
+        axis = 0.0
+        if ref and ref.get("lo") and f.name in hole_sketches:
+            # a hole's axis: through the body when its point is in/on the part, away from it
+            # when the point is outside (a placement that misses, as 模柄's 3D草图3)
+            p = wpts[0] if wpts else [c * 1000 for c in t]
+            cen = [(lo + hi) / 2 for lo, hi in zip(ref["lo"], ref["hi"])]
+            v = [cen[i] - p[i] for i in range(3)]
+            proj = sum(v[i] * n[i] for i in range(3))
+            perp = math.sqrt(max(0.0, sum((v[i] - proj * n[i]) ** 2 for i in range(3))))
+            inside = all(ref["lo"][i] - tol <= p[i] <= ref["hi"][i] + tol for i in range(3))
+            if inside:
+                axis = perp
+            else:
+                span = max(max(h - lo for lo, h in zip(ref["lo"], ref["hi"])), 1.0) * 2
+                near = float("inf")
+                for j in range(81):
+                    q = [p[i] + (j / 80 * 2 - 1) * span * 1.5 * n[i] for i in range(3)]
+                    d = math.sqrt(sum(max(ref["lo"][i] - q[i], 0.0, q[i] - ref["hi"][i]) ** 2 for i in range(3)))
+                    near = min(near, d)
+                axis = -near
+        return (out_dist, axis)
+
+    plane_orders = [sorted(range(len(f.sketch.planes)), key=lambda k, f=f: plane_score(f, k)) for f in sk_list]
     for pc, rc, ac, dc in ((pc, rc, ac, dc)
                            for pc in itertools.product(*plane_orders)
                            for ac in arc_opts
@@ -1112,7 +1149,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
     def reachable(r, i):
         """Can the solid after step i still become the part? The bosses still to come add at
         most adds[i+1]; cuts, holes, chamfers and fillets only take material away."""
-        if not ref or not ref.get("volume") or i < first_scale:
+        if not ref or not ref.get("volume") or (first_scale < len(order) and i < first_scale):
             return True
         v, target = r["volume"], ref["volume"]
         if i < len(order):
@@ -1284,6 +1321,8 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             # sign): the other turn puts its tool on the plane's other side
             frames = [False, True] if f.kind == "cut" and not first and f.profile else [False]
             unchanged = None
+            unchanged_tried = False
+            alts = []
             # Try an extrude from its recorded plane for every direction before the inferred
             # start offsets (a sketch plane read through the origin may sit on a face of the
             # body): a start offset can yield the same volume and area from the wrong place.
@@ -1319,7 +1358,13 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                     continue
                 if vol is not None and abs(r["volume"] - vol) <= SAME * max(1.0, vol):
                     if unchanged is None:
-                        unchanged = (c2, p_to, r["volume"])
+                        p_noop = dict(p_to, **{"noop:" + f.name: True})
+                        unchanged = (c2, p_noop, r["volume"])
+                        if reachable(r, i):
+                            # a feature that changes nothing in the part's own solid is tried
+                            # first (a cut pointing away, 模柄's 凸台-拉伸2)
+                            unchanged_tried = True
+                            yield from step(i + 1, c2, p_noop, r["volume"])
                     continue
                 if not reachable(r, i):
                     continue
@@ -1327,12 +1372,19 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 if key in seen:
                     continue      # the same solid another way (a through-all cut): one is enough
                 seen.append(key)
-                yield from step(i + 1, c2, p_to, r["volume"])
+                alts.append((c2, p_to, r["volume"]))
             # no way of it changes the solid (a boss inside one before it, from the same sketch): it
-            # adds nothing, and the rest goes on from the solid as it was
-            if not seen and unchanged is not None:
-                yield from step(i + 1, *unchanged)
-            if not seen and unchanged is None:
+            # adds nothing, and the rest goes on from the solid as it was; a feature that changes
+            # nothing in the part's own solid (a cut pointing away, 模柄's 凸台-拉伸2) is one of
+            # the ways to try, ranked by how close the solid is to the part's volume
+            if unchanged is not None and not unchanged_tried:
+                alts.append(unchanged)
+            target = ref.get("volume") if ref else None
+            if target:
+                alts.sort(key=lambda a: abs((a[2] or 0.0) - target))
+            for c2, p_to, v in alts:
+                yield from step(i + 1, c2, p_to, v)
+            if not alts and not unchanged_tried:
                 stop(f.name, "every direction or operation of the extrude failed, or was pruned")
                 if dead is not None:
                     dead.add(state)
@@ -1510,6 +1562,14 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             # copies off the part changes it less (FTC 09's LPattern1: 2 of its 4 holes)
             seen, ways = [], []
             for what in whats:
+                if pats and all(picked.get("noop:" + n) for n in what):
+                    # the pattern repeats only features that changed nothing (模柄's M4
+                    # 螺纹孔1): every way leaves the solid as it was
+                    p2 = dict(picked, **{"pattern:" + f.name: (pats[0], what)})
+                    _d, r = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
+                    if ok(r, i) and reachable(r, i):
+                        yield from step(i + 1, choices, p2, r["volume"])
+                    continue
                 for p in pats[:40]:
                     p2 = dict(picked, **{"pattern:" + f.name: (p, what)})
                     _d, r = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
@@ -1628,6 +1688,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
         if f.kind == "hole":
             # blind (its depth) or through all, drilled one way or the other: the ways that cut
             seen = []
+            unchanged = None
             if f.points3d:
                 # 3D-placed: each point's axis is the solid's own (no point sets to choose)
                 sets = [None]
@@ -1648,13 +1709,21 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                     break
                 p2 = dict(picked, **{"hole:" + f.name: opt[:2], "holepts:" + f.name: opt[2]})
                 _d, r = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
-                if not ok(r, i) or (vol is not None and r["volume"] >= vol - SAME * max(1.0, vol)):
+                if not ok(r, i):
+                    continue
+                if vol is not None and r["volume"] >= vol - SAME * max(1.0, vol):
+                    # a hole that cuts nothing (its placement misses the body, as 模柄's M4
+                    # 螺纹孔1 does): the solid goes on as it was
+                    if unchanged is None:
+                        unchanged = (dict(p2, **{"noop:" + f.name: True}), r["volume"])
                     continue
                 key = (round(r["volume"], 6), round(r["area"], 6))
                 if key in seen:
                     continue
                 seen.append(key)
                 yield from step(i + 1, choices, p2, r["volume"])
+            if not seen and unchanged is not None:
+                yield from step(i + 1, choices, *unchanged)
             return
         d = features.design(name, feats, choices, planes, constraints, picked)
         if d.pop("pending", None) != f.name:

@@ -83,5 +83,36 @@ class NewFileNumbering(unittest.TestCase):
         self.assertIn(sk.lines.index((1, 4)), sk.construction)
 
 
+class UpgradedFilePositionalNumbering(unittest.TestCase):
+    """A pre-2015 sketch upgraded into a 2015+ stream (上模板.SLDPRT's 草图1): the stream has
+    the modern start number, but the sketch's segment records keep the old positional
+    references. The positional reading is still chosen when it matches the edges read."""
+
+    def setUp(self):
+        self.order = [10, 20, 30, 40, 50]
+        pts = {10: (0.0, 0.0), 20: (10.0, 0.0), 30: (5.0, 8.0), 40: (5.0, 0.0), 50: (5.0, 8.0)}
+        self._orig = sketchread._entities
+        sketchread._entities = lambda b, s, e: [("P", pid, *pts[pid], True) for pid in self.order]
+
+    def tearDown(self):
+        sketchread._entities = self._orig
+
+    def test_positions_still_decode_in_a_modern_stream(self):
+        # square edges read from the point handles plus two centrelines read as solid lines;
+        # their segment records hold positions 0..4 although the file is read as modern.
+        sk = Sketch("Sketch1", 0, 0)
+        sk.points = {10: (0.0, 0.0), 20: (10.0, 0.0), 30: (10.0, 8.0), 40: (0.0, 8.0),
+                     50: (5.0, 0.0), 60: (5.0, 8.0), 70: (0.0, 4.0), 80: (10.0, 4.0)}
+        sk.lines = [(10, 20), (20, 30), (30, 40), (40, 10), (50, 60), (70, 80)]
+        order = [10, 20, 30, 40, 50, 60, 70, 80]
+        sketchread._entities = lambda b, s, e: [("P", pid, *sk.points[pid], True) for pid in order]
+        b = b"".join([
+            _seg(1, 0, 1, 1), _seg(2, 1, 2, 1), _seg(3, 2, 3, 1), _seg(4, 3, 0, 1),
+            _seg(5, 4, 5, 0), _seg(6, 6, 7, 0),
+        ])
+        features._read_segments(b, sk, 0, len(b), {}, old=False)
+        self.assertEqual(sk.construction, {4, 5})
+
+
 if __name__ == "__main__":
     unittest.main()

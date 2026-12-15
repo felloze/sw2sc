@@ -353,27 +353,68 @@ fn search(ctx: &mut Ctx) -> Option<Value> {
     // sketches before the feature it got stuck at). What is built up to there depends only on
     // those, so a later set with the same planes for them stops there too and is skipped
     let mut stuck: Vec<(String, Vec<(usize, usize)>)> = Vec::new();
-    // each sketch's planes, those that put its points inside the part's box first (a sketch on a
-    // face of the part lies on the part; a cut's outline may reach past it, so it only orders)
+    // each sketch's planes, those that put its geometry inside the part's box first (a sketch on
+    // a face of the part lies on the part; a cut's outline may reach past it, so it only
+    // orders); a hole placement's axis through the body when its point is on/in the part, and
+    // away from it when the point is outside
+    let hole_sketches: HashSet<&str> = ctx.feats.iter().filter(|f| f.kind == "hole").filter_map(|f| f.profile.as_deref()).collect();
     let plane_orders: Vec<Vec<usize>> = sk_list
         .iter()
         .map(|(name, n, _)| {
             let sk = ctx.by_fname(name).and_then(|f| f.sketch.as_ref()).unwrap();
-            let outside = |k: usize| -> usize {
-                let Some(rf) = ctx.rf.as_ref() else { return 0 };
-                let (Some(lo), Some(hi)) = (rf.lo, rf.hi) else { return 0 };
-                let ([x, y, _], t) = sk.planes[k].0;
-                let tol = REL * (0..3).map(|i| hi[i] - lo[i]).fold(f64::NEG_INFINITY, f64::max).max(1.0) + 1e-6;
-                sk.points
-                    .values()
-                    .filter(|(u, v)| {
-                        let w = [0, 1, 2].map(|i| (t[i] + u * x[i] + v * y[i]) * 1000.0);
-                        (0..3).any(|i| w[i] < lo[i] - tol || w[i] > hi[i] + tol)
-                    })
-                    .count()
+            let score = |k: usize| -> (f64, f64) {
+                let Some(rf) = ctx.rf.as_ref() else { return (0.0, 0.0) };
+                let (Some(lo), Some(hi)) = (rf.lo, rf.hi) else { return (0.0, 0.0) };
+                let (frame, _how) = &sk.planes[k];
+                let ([x, y, nrm], t) = *frame;
+                let mut lpts: Vec<(f64, f64)> = sk.points.values().copied().collect();
+                for &(c, r) in &sk.circles {
+                    if let Some(&(cu, cv)) = sk.points.get(&c) {
+                        for j in 0..16 {
+                            let a = 2.0 * std::f64::consts::PI * j as f64 / 16.0;
+                            lpts.push((cu + r * a.cos(), cv + r * a.sin()));
+                        }
+                    }
+                }
+                for &(a, b, c) in &sk.arcs {
+                    if let (Some(&(ax, ay)), Some(&(bx, by)), Some(&(cx, cy))) = (sk.points.get(&a), sk.points.get(&b), sk.points.get(&c)) {
+                        lpts.push(((ax + bx + cx) / 3.0, (ay + by + cy) / 3.0));
+                    }
+                }
+                let mut wpts: Vec<[f64; 3]> = Vec::new();
+                let mut out_dist = 0.0;
+                for &(u, v) in &lpts {
+                    let w = [0, 1, 2].map(|i| (t[i] + u * x[i] + v * y[i]) * 1000.0);
+                    wpts.push(w);
+                    out_dist += (0..3).map(|i| (lo[i] - w[i]).max(0.0).max(w[i] - hi[i])).sum::<f64>();
+                }
+                let mut axis = 0.0;
+                if hole_sketches.contains(name.as_str()) {
+                    let p = wpts.first().copied().unwrap_or_else(|| t.map(|c| c * 1000.0));
+                    let cen = [0, 1, 2].map(|i| (lo[i] + hi[i]) / 2.0);
+                    let vv = [0, 1, 2].map(|i| cen[i] - p[i]);
+                    let proj: f64 = (0..3).map(|i| vv[i] * nrm[i]).sum();
+                    let perp = ((0..3).map(|i| (vv[i] - proj * nrm[i]).powi(2)).sum::<f64>()).max(0.0).sqrt();
+                    let tol = REL * (0..3).map(|i| hi[i] - lo[i]).fold(f64::NEG_INFINITY, f64::max).max(1.0) + 1e-6;
+                    let inside = (0..3).all(|i| lo[i] - tol <= p[i] && p[i] <= hi[i] + tol);
+                    if inside {
+                        axis = perp;
+                    } else {
+                        let span = (0..3).map(|i| hi[i] - lo[i]).fold(1.0f64, f64::max) * 2.0;
+                        let mut near = f64::INFINITY;
+                        for j in 0..=80 {
+                            let k2 = (j as f64 / 80.0 * 2.0 - 1.0) * span * 1.5;
+                            let q = [0, 1, 2].map(|i| p[i] + k2 * nrm[i]);
+                            let d = ((0..3).map(|i| (lo[i] - q[i]).max(0.0).max(q[i] - hi[i]).powi(2)).sum::<f64>()).sqrt();
+                            near = near.min(d);
+                        }
+                        axis = -near;
+                    }
+                }
+                (out_dist, axis)
             };
             let mut ks: Vec<usize> = (0..*n).collect();
-            ks.sort_by_key(|k| outside(*k)); // stable, as Python's sorted
+            ks.sort_by(|a, b| score(*a).partial_cmp(&score(*b)).unwrap_or(std::cmp::Ordering::Equal)); // stable
             ks
         })
         .collect();
@@ -655,7 +696,7 @@ impl Shared {
 
     /// Can the solid after step i still become the part?
     fn reachable(&self, rf: Option<&Eval>, r: &Eval, i: usize) -> bool {
-        if i < self.first_scale {
+        if self.first_scale < self.order.len() && i < self.first_scale {
             return true;
         }
         let Some(target) = rf.and_then(|x| x.volume).filter(|v| *v != 0.0) else { return true };
@@ -1015,6 +1056,8 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
             let sides: Vec<Option<&str>> = if f.thin_mm.is_some_and(|t| t != 0.0) { vec![Some("center"), Some("inside"), Some("outside")] } else { vec![None] };
             let directions: &[&str] = if f.mid_plane { &["symmetric"] } else { &["positive", "negative", "symmetric"] };
             let mut unchanged: Option<(Choices, Picks, Option<f64>)> = None;
+            let mut unchanged_tried = false;
+            let mut alts: Vec<(Choices, Picks, Option<f64>)> = Vec::new();
             // a cut may keep its profile and take the rest (SolidWorks' flip side to cut): tried last
             let flips: Vec<bool> = if f.kind == "cut" && !first && !f.thin_mm.is_some_and(|t| t != 0.0) { vec![false, true] } else { vec![false] };
             // a cut whose sketch plane's frame reads either way round: the other turn puts its
@@ -1085,7 +1128,16 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                                     if let Some(vol) = vol {
                                         if (v - vol).abs() <= SAME * vol.max(1.0) {
                                             if unchanged.is_none() {
-                                                unchanged = Some((c2.clone(), p_to.clone(), r.volume));
+                                                let p_noop = p_to.with(&format!("noop:{}", f.name), json!(true));
+                                                unchanged = Some((c2.clone(), p_noop.clone(), r.volume));
+                                                if sh.reachable(rf.as_ref(), &r, i) {
+                                                    // a feature that changes nothing in the part's own
+                                                    // solid is tried first (模柄's 凸台-拉伸2)
+                                                    unchanged_tried = true;
+                                                    if step(ctx, sh, i + 1, &c2, &p_noop, r.volume, sink) {
+                                                        return true;
+                                                    }
+                                                }
                                             }
                                             continue;
                                         }
@@ -1099,9 +1151,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                                         continue; // the same solid another way: one is enough
                                     }
                                     seen.push(key);
-                                    if step(ctx, sh, i + 1, &c2, &p_to, r.volume, sink) {
-                                        return true;
-                                    }
+                                    alts.push((c2.clone(), p_to.clone(), r.volume));
                                 }
                                 }
                             }
@@ -1112,12 +1162,31 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
             }
             }
             // no way of it changes the solid (a boss inside one before it, from the same sketch):
-            // it adds nothing, and the rest goes on from the solid as it was
-            if seen.is_empty() {
-                if let Some((c2, p_to, v)) = unchanged {
-                    return step(ctx, sh, i + 1, &c2, &p_to, v, sink);
+            // it adds nothing, and the rest goes on from the solid as it was; a feature that
+            // changes nothing in the part's own solid is one of the ways to try, ranked by how
+            // close the solid is to the part's volume
+            if let Some((c2, p_to, v)) = unchanged {
+                if !unchanged_tried {
+                    alts.push((c2, p_to, v));
                 }
-                ctx.dead.insert(state.clone());
+            }
+            if let Some(target) = rf.as_ref().and_then(|x| x.volume) {
+                alts.sort_by(|a, b| {
+                    let da = (a.2.unwrap_or(0.0) - target).abs();
+                    let db = (b.2.unwrap_or(0.0) - target).abs();
+                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                });
+            }
+            if alts.is_empty() {
+                if !unchanged_tried {
+                    ctx.dead.insert(state.clone());
+                }
+                return false;
+            }
+            for (c2, p_to, v) in alts {
+                if step(ctx, sh, i + 1, &c2, &p_to, v, sink) {
+                    return true;
+                }
             }
             false
         }
@@ -1342,6 +1411,19 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
             let mut seen = Vec::new();
             let mut ways: Vec<(f64, Picks, Option<f64>)> = Vec::new();
             for what in &whats {
+                if !pats.is_empty() && what.iter().all(|n| picks.get(&format!("noop:{n}")).and_then(Value::as_bool) == Some(true)) {
+                    // the pattern repeats only features that changed nothing (模柄's M4 螺纹孔1)
+                    let p2 = picks.with(&format!("pattern:{}", f.name), json!([pats[0], what]));
+                    let (_d, r) = ctx.prefix(choices, &p2, &f.name.clone());
+                    if ok_at(ctx, sh, &r, i) {
+                        if let Some(r) = r {
+                            if sh.reachable(ctx.rf.as_ref(), &r, i) && step(ctx, sh, i + 1, choices, &p2, r.volume, sink) {
+                                return true;
+                            }
+                        }
+                    }
+                    continue;
+                }
                 for p in pats.iter().take(40) {
                     let p2 = picks.with(&format!("pattern:{}", f.name), json!([p, what]));
                     let (_d, r) = ctx.prefix(choices, &p2, &f.name.clone());
@@ -1478,83 +1560,77 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
         "hole" => {
             // blind or through all, drilled one way or the other, at which of its sketch's points
             let mut seen: Vec<(i64, i64)> = Vec::new();
+            let mut unchanged: Option<(Picks, Option<f64>)> = None;
+            let mut opts: Vec<(Picks, bool)> = Vec::new();
             if !f.points3d.is_empty() {
                 // 3D-placed: each point's axis is the solid's own (no point sets to choose)
                 for (a, c) in [(false, false), (false, true), (true, false), (true, true)] {
-                    if a && !f.hole.contains_key("depth") && !seen.is_empty() {
-                        return false;
+                    opts.push((picks.with(&format!("hole:{}", f.name), json!([a, c])), a));
+                }
+            } else {
+                let sk = ctx.by_fname(f.profile.as_deref().unwrap_or("")).and_then(|x| x.sketch.clone()).unwrap();
+                let mut ids: Vec<u32> = sk.points.keys().copied().collect();
+                ids.sort();
+                let mut uniq: Vec<((i64, i64), u32)> = Vec::new();
+                for pid in ids {
+                    let (u, v) = sk.points[&pid];
+                    let key = ((round(u, 9) * 1e9).round() as i64, (round(v, 9) * 1e9).round() as i64);
+                    if !uniq.iter().any(|x| x.0 == key) {
+                        uniq.push((key, pid));
                     }
-                    let p2 = picks.with(&format!("hole:{}", f.name), json!([a, c]));
-                    let (_d, r) = ctx.prefix(choices, &p2, &f.name);
-                    if !ok_at(ctx, sh, &r, i) {
-                        continue;
+                }
+                let keep: BTreeSet<u32> = uniq.iter().map(|x| x.1).collect();
+                let flag = |p: &u32| sk.point_flags.get(p).copied();
+                let cands = [
+                    keep.iter().filter(|p| flag(p) == Some(2)).copied().collect::<BTreeSet<_>>(),
+                    keep.iter().filter(|p| matches!(flag(p), Some(1) | Some(2))).copied().collect(),
+                    keep.iter().filter(|p| flag(p) == Some(1)).copied().collect(),
+                    keep.clone(),
+                ];
+                let mut sets: Vec<BTreeSet<u32>> = Vec::new();
+                for (k, s) in cands.iter().enumerate() {
+                    if !s.is_empty() && !cands[..k].contains(s) {
+                        sets.push(s.clone());
                     }
-                    let r = r.unwrap();
-                    if let Some(vol) = vol {
-                        if r.volume.unwrap_or(0.0) >= vol - SAME * vol.max(1.0) {
-                            continue;
+                }
+                for s in &sets {
+                    for (a, c) in [(false, false), (false, true), (true, false), (true, true)] {
+                        opts.push((picks.with(&format!("hole:{}", f.name), json!([a, c])).with(&format!("holepts:{}", f.name), json!(s)), a));
+                    }
+                }
+            }
+            for (p2, through) in opts {
+                if through && !f.hole.contains_key("depth") && !seen.is_empty() {
+                    break; // (the Python's break leaves the hole's loop)
+                }
+                let (_d, r) = ctx.prefix(choices, &p2, &f.name);
+                if !ok_at(ctx, sh, &r, i) {
+                    continue;
+                }
+                let r = r.unwrap();
+                if let Some(vol) = vol {
+                    if r.volume.unwrap_or(0.0) >= vol - SAME * vol.max(1.0) {
+                        // a hole that cuts nothing (its placement misses the body, as 模柄's M4
+                        // 螺纹孔1 does): the solid goes on as it was
+                        if unchanged.is_none() {
+                            let p_noop = p2.with(&format!("noop:{}", f.name), json!(true));
+                            unchanged = Some((p_noop, r.volume));
                         }
-                    }
-                    let key = (k6(r.volume), k6(r.area));
-                    if seen.contains(&key) {
                         continue;
                     }
-                    seen.push(key);
-                    if step(ctx, sh, i + 1, choices, &p2, r.volume, sink) {
-                        return true;
-                    }
                 }
-                return false;
-            }
-            let sk = ctx.by_fname(f.profile.as_deref().unwrap_or("")).and_then(|x| x.sketch.clone()).unwrap();
-            let mut ids: Vec<u32> = sk.points.keys().copied().collect();
-            ids.sort();
-            let mut uniq: Vec<((i64, i64), u32)> = Vec::new();
-            for pid in ids {
-                let (u, v) = sk.points[&pid];
-                let key = ((round(u, 9) * 1e9).round() as i64, (round(v, 9) * 1e9).round() as i64);
-                if !uniq.iter().any(|x| x.0 == key) {
-                    uniq.push((key, pid));
+                let key = (k6(r.volume), k6(r.area));
+                if seen.contains(&key) {
+                    continue;
+                }
+                seen.push(key);
+                if step(ctx, sh, i + 1, choices, &p2, r.volume, sink) {
+                    return true;
                 }
             }
-            let keep: BTreeSet<u32> = uniq.iter().map(|x| x.1).collect();
-            let flag = |p: &u32| sk.point_flags.get(p).copied();
-            let cands = [
-                keep.iter().filter(|p| flag(p) == Some(2)).copied().collect::<BTreeSet<_>>(),
-                keep.iter().filter(|p| matches!(flag(p), Some(1) | Some(2))).copied().collect(),
-                keep.iter().filter(|p| flag(p) == Some(1)).copied().collect(),
-                keep.clone(),
-            ];
-            let mut sets: Vec<BTreeSet<u32>> = Vec::new();
-            for (k, s) in cands.iter().enumerate() {
-                if !s.is_empty() && !cands[..k].contains(s) {
-                    sets.push(s.clone());
-                }
-            }
-            for s in &sets {
-                for (a, c) in [(false, false), (false, true), (true, false), (true, true)] {
-                    if a && !f.hole.contains_key("depth") && !seen.is_empty() {
-                        return false; // (the Python's break leaves the hole's loop)
-                    }
-                    let p2 = picks.with(&format!("hole:{}", f.name), json!([a, c])).with(&format!("holepts:{}", f.name), json!(s));
-                    let (_d, r) = ctx.prefix(choices, &p2, &f.name);
-                    if !ok_at(ctx, sh, &r, i) {
-                        continue;
-                    }
-                    let r = r.unwrap();
-                    if let Some(vol) = vol {
-                        if r.volume.unwrap_or(0.0) >= vol - SAME * vol.max(1.0) {
-                            continue;
-                        }
-                    }
-                    let key = (k6(r.volume), k6(r.area));
-                    if seen.contains(&key) {
-                        continue;
-                    }
-                    seen.push(key);
-                    if step(ctx, sh, i + 1, choices, &p2, r.volume, sink) {
-                        return true;
-                    }
+            if seen.is_empty() {
+                if let Some((p2, v)) = unchanged {
+                    return step(ctx, sh, i + 1, choices, &p2, v, sink);
                 }
             }
             false
