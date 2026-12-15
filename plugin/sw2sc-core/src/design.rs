@@ -58,10 +58,184 @@ pub fn param_name(sketch: &str, dim: &str) -> String {
     if n.chars().next().is_some_and(|c| c.is_ascii_digit()) { format!("_{n}") } else { n }
 }
 
+/// For each OFFSETEDGE offset of the sketch, the earlier sketch curve its source circle is:
+/// matched in model space (centre and radius) among the sketch features emitted so far.
+/// Returns output curve id -> (source sketch feature id, source curve id). Port of `_proj_sources`.
+fn proj_sources(sk: &Sketch, emitted: &[Value]) -> HashMap<String, (i64, String)> {
+    let mut out = HashMap::new();
+    if sk.edge_offsets.is_empty() {
+        return out;
+    }
+    let Some(([x0, y0, _], t)) = sk.plane() else { return out };
+    let flip = sk.flip_frame;
+    let (x, y) = if flip { (x0.map(|c| -c), y0.map(|c| -c)) } else { (x0, y0) };
+    let o = [t[0] * 1000.0, t[1] * 1000.0, t[2] * 1000.0];
+    let world = |cx: f64, cy: f64| -> [f64; 3] {
+        let u = if flip { -cx * 1000.0 } else { cx * 1000.0 };
+        let v = cy * 1000.0;
+        [o[0] + u * x[0] + v * y[0], o[1] + u * x[1] + v * y[1], o[2] + u * x[2] + v * y[2]]
+    };
+    let arr3 = |v: &Value| -> Option<[f64; 3]> { Some([v.get(0)?.as_f64()?, v.get(1)?.as_f64()?, v.get(2)?.as_f64()?]) };
+    for e in &sk.edge_offsets {
+        let wc = world(e.center.0, e.center.1);
+        let mut hits: Vec<(i64, String)> = Vec::new();
+        for g in emitted {
+            if g["type"].as_str() != Some("sketch") || g["plane"]["type"].as_str() != Some("custom") {
+                continue;
+            }
+            let Some(id) = g["id"].as_i64() else { continue };
+            let pp = &g["plane"]["plane"];
+            let (Some(origin), Some(xd), Some(yd)) = (arr3(&pp["origin"]), arr3(&pp["x_dir"]), arr3(&pp["y_dir"])) else { continue };
+            let Some(pts) = g["sketch"]["points"].as_array() else { continue };
+            let Some(curves) = g["sketch"]["curves"].as_array() else { continue };
+            for c in curves {
+                if c["type"].as_str() != Some("circle") {
+                    continue;
+                }
+                let Some(pos) = c["c"].as_u64().and_then(|i| pts.get(i as usize)).and_then(|p| p["pos"].as_array()) else { continue };
+                let (Some(px), Some(py)) = (pos.first().and_then(Value::as_f64), pos.get(1).and_then(Value::as_f64)) else { continue };
+                let cc = [origin[0] + px * xd[0] + py * yd[0], origin[1] + px * xd[1] + py * yd[1], origin[2] + px * xd[2] + py * yd[2]];
+                let d = ((cc[0] - wc[0]).powi(2) + (cc[1] - wc[1]).powi(2) + (cc[2] - wc[2]).powi(2)).sqrt();
+                if d < 1e-6 && (c["r"].as_f64().unwrap_or(f64::NAN) - e.radius * 1000.0).abs() < 1e-6 {
+                    hits.push((id, c["id"].as_str().unwrap_or("").to_string()));
+                }
+            }
+        }
+        if hits.len() == 1 {
+            out.insert(e.out.clone(), hits.remove(0));
+        }
+    }
+    out
+}
+
+/// One edge offset as the design writes it: its output circle, source circle and dimension.
+struct EdgePlan {
+    out: String,
+    n: usize,
+    ctr: u32,
+    radius: f64,
+    out_radius: f64,
+    param: String,
+    value: f64,
+    reverse: bool,
+    distance: f64,
+    src_sketch: i64,
+    src_curve: String,
+}
+
+/// The sketch's edge-referenced offsets as a native SolidCraft offset plan: None unless the sketch
+/// is nothing but such offsets, each with its dim and a resolved source (port of `_edge_offset_plan`).
+fn edge_offset_plan(sk: &Sketch) -> Option<Vec<EdgePlan>> {
+    let entries = &sk.edge_offsets;
+    let dims: Vec<&crate::features::Dim> = sk.dims.iter().filter(|d| d.cls == "sgOffsetDim").collect();
+    if entries.is_empty() || dims.len() != entries.len() || sk.circles.len() != entries.len() || !sk.lines.is_empty() || !sk.arcs.is_empty() {
+        return None;
+    }
+    let mut used = vec![false; entries.len()];
+    let mut plan: Vec<EdgePlan> = Vec::new();
+    for d in dims {
+        let val = d.value;
+        // a dim takes the entry whose backed-up distance is its value; else the next in order
+        let mut pick = entries.iter().enumerate().position(|(j, e)| !used[j] && e.dist.is_some_and(|x| (x - val.abs()).abs() < 1e-7));
+        if pick.is_none() {
+            pick = (0..entries.len()).find(|&j| !used[j]);
+        }
+        let p = pick?;
+        used[p] = true;
+        let e = &entries[p];
+        let n = e.out.strip_prefix('c')?.parse::<usize>().ok()?.checked_sub(1)?;
+        let &(ctr, r_out) = sk.circles.get(n)?;
+        let &cpt = sk.points.get(&ctr)?;
+        if dist(cpt, e.center) > 1e-7 {
+            return None;
+        }
+        let &(src_sketch, ref src_curve) = sk.proj_sources.get(&e.out)?;
+        plan.push(EdgePlan {
+            out: e.out.clone(),
+            n,
+            ctr,
+            radius: e.radius,
+            out_radius: r_out,
+            param: param_name(&sk.name, &d.name),
+            value: round(val * 1000.0, 9),
+            reverse: r_out > e.radius,
+            distance: round((e.radius - r_out) * 1000.0, 9),
+            src_sketch,
+            src_curve: src_curve.clone(),
+        });
+    }
+    let ctrs: HashSet<u32> = plan.iter().map(|p| p.ctr).collect();
+    if ctrs.len() != plan.len() {
+        return None;
+    }
+    Some(plan)
+}
+
+/// The sketch as SolidCraft's own offsets: each source circle an earlier sketch's curve projected
+/// in (a project link), each output circle the offset SolidCraft makes from it, driven by the
+/// SolidWorks offset dimension (port of `_offset_sketch_feature`).
+fn offset_sketch_feature(sk: &mut Sketch, fid: i64, plan: &[EdgePlan]) -> Value {
+    let ([x, y, _n], t) = sk.plane().expect("a sketch with a plane");
+    let flip = sk.flip_frame;
+    let (x, y) = if flip { (x.map(|c| -c), y.map(|c| -c)) } else { (x, y) };
+    let points = sk.points.clone();
+    let construction = sk.construction_circles.clone();
+    let n_out = sk.circles.len();
+    let circles = sk.circles.clone();
+    let mut pts: Vec<Value> = vec![json!({"fixed": true, "id": "origin", "pos": [0.0, 0.0]})];
+    let mut index: IndexMap<u32, usize> = IndexMap::new();
+    let pt = |pid: u32, link: Option<String>, pts: &mut Vec<Value>, index: &mut IndexMap<u32, usize>| -> usize {
+        if let Some(&i) = index.get(&pid) {
+            return i;
+        }
+        let (u, v) = points[&pid];
+        let mut p = json!({"fixed": true, "id": format!("p{}", pts.len()),
+                           "pos": [if flip { -u * 1000.0 } else { u * 1000.0 }, v * 1000.0]});
+        if let Some(l) = link {
+            p["link"] = json!(l);
+        }
+        let i = pts.len();
+        index.insert(pid, i);
+        pts.push(p);
+        i
+    };
+    let (mut curves, mut links, mut offsets, mut cons, mut params): (Vec<Value>, Vec<Value>, Vec<Value>, Vec<Value>, Vec<Value>) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (i, e) in plan.iter().enumerate() {
+        let c = pt(e.ctr, Some(format!("j{}", i + 1)), &mut pts, &mut index);
+        let sid = format!("c{}", n_out + i + 1);
+        curves.push(json!({"c": c, "construction": true, "id": sid, "link": format!("j{}", i + 1),
+                           "r": e.radius * 1000.0, "type": "circle"}));
+        links.push(json!({"id": format!("j{}", i + 1), "kind": "project",
+                          "source": {"curve": e.src_curve, "sketch": e.src_sketch, "type": "sketch_curve"}}));
+        offsets.push(json!({"closed": true, "distance": e.distance, "outputs": [e.out], "sources": [[sid, true]]}));
+        cons.push(json!({"id": format!("k{}", i + 1), "output": e.out, "param": e.param,
+                         "reverse": e.reverse, "type": "offset_distance", "value": e.value}));
+        params.push(json!({"name": e.param, "expr": repr(e.value), "model": true, "unit": "mm"}));
+    }
+    for e in plan {
+        let c = pt(e.ctr, None, &mut pts, &mut index);
+        let r = circles.get(e.n).map_or(e.out_radius, |c| c.1);
+        curves.push(json!({"c": c, "construction": construction.contains(&e.n), "id": e.out,
+                           "r": r * 1000.0, "type": "circle"}));
+    }
+    let plane = json!({"type": "custom", "plane": {"origin": [t[0] * 1000.0, t[1] * 1000.0, t[2] * 1000.0], "x_dir": x, "y_dir": y}});
+    let (k, j, c, p) = (cons.len(), links.len(), curves.len(), pts.len() - 1);
+    sk.params = params;
+    json!({"id": fid, "name": sk.name, "plane": plane, "suppressed": false, "type": "sketch",
+           "sketch": {"constraints": cons, "curves": curves, "links": links, "offsets": offsets, "points": pts,
+                      "counters": {"a": 0, "c": c, "j": j, "k": k, "l": 0, "p": p}}})
+}
+
 /// A SolidCraft sketch feature: the sketch on a custom plane (origin, x and y directions in
 /// model space, mm), its points and curves. Sets the sketch's params, offsets, skips.
 pub fn sketch_feature(sk: &mut Sketch, fid: i64, constraints: bool) -> Value {
     let ([x, y, _n], t) = sk.plane().expect("a sketch with a plane");
+    if constraints {
+        if let Some(plan) = edge_offset_plan(sk) {
+            return offset_sketch_feature(sk, fid, &plan);
+        }
+    }
     // the frame turned a half turn: a face plane's x and y directions may be read either way
     // round, and the turn puts the sketch on the plane origin's other side
     let (x, y) = if sk.flip_frame { (x.map(|c| -c), y.map(|c| -c)) } else { (x, y) };
@@ -975,6 +1149,9 @@ fn relation_constraints(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &
     {
         let mut want: std::collections::BTreeSet<(String, u16)> = std::collections::BTreeSet::new();
         for rel in &sk.relations {
+            if rel.kind == 16 {
+                continue; // OFFSETEDGE: its handles are entity handles, not this sketch's curves
+            }
             for g in &rel.groups {
                 for h in g {
                     if h.cls == "line" || h.cls == "arc" {
@@ -1421,6 +1598,9 @@ fn pending(
             continue;
         }
         let body = out.iter().find_map(|g| g.get("body_names").and_then(|b| b.get(0)).and_then(Value::as_str).map(String::from));
+        if !(face_of.contains_key(&fm.name) && body.is_some()) && !sk.edge_offsets.is_empty() {
+            sk.proj_sources = proj_sources(&sk, &out);
+        }
         match (face_of.get(&fm.name), body) {
             (Some((p, n)), Some(body)) => {
                 let g = face_sketch(&fm.name, nid, *p, *n, &body);
@@ -1516,6 +1696,9 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                     return pending(name, feats, planes, choices, constraints, &selected, &face_of, out, nid, &why);
                 }
                 let body = out.iter().find_map(|g| g.get("body_names").and_then(|b| b.get(0)).and_then(Value::as_str).map(String::from));
+                if !(face_of.contains_key(&fm.name) && body.is_some()) && !sk.edge_offsets.is_empty() {
+                    sk.proj_sources = proj_sources(&sk, &out);
+                }
                 match (face_of.get(&fm.name), body) {
                     (Some((p, n)), Some(body)) => {
                         let g = face_sketch(&fm.name, nid, *p, *n, &body);
@@ -2545,5 +2728,59 @@ mod tests {
         sk.dims[0].value += 1e-6;
         let _d = sketch_feature(&mut sk, 1, true);
         assert!(sk.params.is_empty());
+    }
+
+    #[test]
+    fn edge_offset_sketch_is_written_as_a_solidcraft_offset() {
+        use crate::features::EdgeOffset;
+        let mut sk = Sketch::new("S", 0);
+        sk.points.extend([(8, (0.0, 0.0059)), (19, (0.0, 0.003))]);
+        sk.circles = vec![(8, 0.000475), (19, 0.000475)];
+        sk.dims = vec![
+            crate::features::Dim { name: "D1".into(), cls: "sgOffsetDim".into(), value: 0.000025, handles: vec![] },
+            crate::features::Dim { name: "D2".into(), cls: "sgOffsetDim".into(), value: 0.000025, handles: vec![] },
+        ];
+        sk.edge_offsets = vec![
+            EdgeOffset { out: "c1".into(), center: (0.0, 0.0059), radius: 0.0005, dist: Some(0.000025) },
+            EdgeOffset { out: "c2".into(), center: (0.0, 0.003), radius: 0.0005, dist: Some(0.000025) },
+        ];
+        sk.proj_sources.extend([("c1".to_string(), (7i64, "c2".to_string())), ("c2".to_string(), (7, "c1".to_string()))]);
+        sk.add_plane(&(crate::features::FRONT, [0.0; 3]), "test", false);
+        let g = sketch_feature(&mut sk, 3, true);
+        let body = &g["sketch"];
+        assert_eq!(body["links"], json!([
+            {"id": "j1", "kind": "project", "source": {"curve": "c2", "sketch": 7, "type": "sketch_curve"}},
+            {"id": "j2", "kind": "project", "source": {"curve": "c1", "sketch": 7, "type": "sketch_curve"}},
+        ]));
+        assert_eq!(body["offsets"], json!([
+            {"closed": true, "distance": 0.025, "outputs": ["c1"], "sources": [["c3", true]]},
+            {"closed": true, "distance": 0.025, "outputs": ["c2"], "sources": [["c4", true]]},
+        ]));
+        assert_eq!(body["constraints"][0], json!({"id": "k1", "output": "c1", "param": "S_D1", "reverse": false, "type": "offset_distance", "value": 0.025}));
+        assert_eq!(sk.params, [json!({"name": "S_D1", "expr": "0.025", "model": true, "unit": "mm"}),
+                               json!({"name": "S_D2", "expr": "0.025", "model": true, "unit": "mm"})]);
+        let pts = body["points"].as_array().unwrap();
+        assert_eq!(pts.len(), 3);
+        assert_eq!((pts[1]["id"].as_str(), pts[1]["fixed"].as_bool(), pts[1]["link"].as_str()), (Some("p1"), Some(true), Some("j1")));
+        assert_eq!((pts[2]["id"].as_str(), pts[2]["fixed"].as_bool(), pts[2]["link"].as_str()), (Some("p2"), Some(true), Some("j2")));
+        assert!((pts[1]["pos"][1].as_f64().unwrap() - 5.9).abs() < 1e-9);
+        assert!((pts[2]["pos"][1].as_f64().unwrap() - 3.0).abs() < 1e-9);
+        let ids: Vec<&str> = body["curves"].as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["c3", "c4", "c1", "c2"]);
+        assert_eq!(body["counters"], json!({"a": 0, "c": 4, "j": 2, "k": 2, "l": 0, "p": 2}));
+    }
+
+    #[test]
+    fn edge_offset_source_resolves_to_an_earlier_sketch_circle() {
+        use crate::features::EdgeOffset;
+        let mut s2 = Sketch::new("S2", 0);
+        s2.points.extend([(2, (0.0, 0.0059)), (3, (0.0, 0.003))]);
+        s2.circles = vec![(2, 0.0005), (3, 0.0005)];
+        s2.add_plane(&(crate::features::FRONT, [0.0; 3]), "test", false);
+        let g2 = sketch_feature(&mut s2, 1, true);
+        let mut s3 = Sketch::new("S3", 0);
+        s3.edge_offsets = vec![EdgeOffset { out: "c1".into(), center: (0.0, 0.0059), radius: 0.0005, dist: None }];
+        s3.add_plane(&(crate::features::FRONT, [0.0; 3]), "test", false);
+        assert_eq!(proj_sources(&s3, &[g2]).get("c1"), Some(&(1, "c1".to_string())));
     }
 }

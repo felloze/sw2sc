@@ -15,6 +15,132 @@ from .sketchread import (_arc_ends, _inside, _loops, _read_sketch, profile_loops
 
 
 # --- SolidCraft features ------------------------------------------------------------------------
+def _proj_sources(sk: Sketch, emitted: list) -> dict:
+    """For each OFFSETEDGE offset of the sketch, the earlier sketch curve its source circle is:
+    the edge or curve SolidWorks offset from, matched in model space (centre and radius) among
+    the sketch features emitted so far. `emitted`: the design's sketch features (JSON).
+    Returns output curve id -> (source sketch feature id, source curve id)."""
+    out = {}
+    entries = getattr(sk, "edge_offsets", None) or []
+    if not entries or sk.plane is None:
+        return out
+    (x, y, _n), t = sk.plane
+    flip = bool(getattr(sk, "flip_frame", False))
+    if flip:
+        x, y = tuple(-c for c in x), tuple(-c for c in y)
+    o = [c * 1000 for c in t]
+
+    def world(cx, cy):
+        u, v = (-cx * 1000 if flip else cx * 1000), cy * 1000
+        return [o[i] + u * x[i] + v * y[i] for i in range(3)]
+
+    for e in entries:
+        wc = world(*e["center"])
+        hits = []
+        for g in emitted:
+            pl = (g.get("plane") or {})
+            if pl.get("type") != "custom" or g.get("type") != "sketch":
+                continue
+            origin, xd, yd = pl["plane"]["origin"], pl["plane"]["x_dir"], pl["plane"]["y_dir"]
+            pts = g["sketch"]["points"]
+            for c in g["sketch"]["curves"]:
+                if c.get("type") != "circle":
+                    continue
+                pos = pts[c["c"]]["pos"]
+                cc = [origin[i] + pos[0] * xd[i] + pos[1] * yd[i] for i in range(3)]
+                if math.dist(cc, wc) < 1e-6 and abs(c["r"] - e["radius"] * 1000) < 1e-6:
+                    hits.append((g["id"], c["id"]))
+        if len(hits) == 1:
+            out[e["out"]] = hits[0]
+    return out
+
+
+def _edge_offset_plan(sk: Sketch) -> list | None:
+    """The sketch's edge-referenced offsets (Offset Entities of a model edge or another sketch's
+    curve) as a native SolidCraft offset plan: an offset dimension, its output circle, the source
+    circle's geometry and the earlier sketch curve to project it from. None unless the sketch is
+    nothing but such offsets, each with its dim and a resolved source."""
+    entries = getattr(sk, "edge_offsets", None) or []
+    srcs = getattr(sk, "proj_sources", None) or {}
+    dims = [(nm, val) for nm, cls, val, _h in sk.dims if cls == "sgOffsetDim"]
+    if not entries or len(dims) != len(entries) or len(sk.circles) != len(entries):
+        return None
+    if sk.lines or sk.arcs:
+        return None
+    used, plan = set(), []
+    for nm, val in dims:
+        # a dim takes the entry whose backed-up distance is its value; else the next in order
+        pick = next((j for j, e in enumerate(entries)
+                     if j not in used and e.get("dist") is not None and abs(e["dist"] - abs(val)) < 1e-7), None)
+        if pick is None:
+            pick = next((j for j in range(len(entries)) if j not in used), None)
+        if pick is None:
+            return None
+        used.add(pick)
+        e = entries[pick]
+        cid = e["out"]
+        n = int(cid[1:]) - 1
+        if not (0 <= n < len(sk.circles)) or cid not in srcs:
+            return None
+        ctr, r_out = sk.circles[n]
+        if ctr not in sk.points or math.dist(sk.points[ctr], e["center"]) > 1e-7:
+            return None
+        src_sketch, src_curve = srcs[cid]
+        plan.append({"out": cid, "n": n, "ctr": ctr, "radius": e["radius"], "out_radius": r_out,
+                     "param": param_name(sk.name, nm), "value": round(val * 1000, 9),
+                     "reverse": r_out > e["radius"], "distance": round((e["radius"] - r_out) * 1000, 9),
+                     "src_sketch": src_sketch, "src_curve": src_curve})
+    if len({p["ctr"] for p in plan}) != len(plan):
+        return None
+    return plan
+
+
+def _offset_sketch_feature(sk: Sketch, fid: int, plan: list) -> dict:
+    """The sketch as SolidCraft's own offsets: each source circle an earlier sketch's curve
+    projected in (a project link, the counterpart of SolidWorks' external reference), each output
+    circle the offset SolidCraft makes from it, driven by the SolidWorks offset dimension."""
+    (x, y, _n), t = sk.plane
+    flip = bool(getattr(sk, "flip_frame", False))
+    if flip:
+        x, y = tuple(-c for c in x), tuple(-c for c in y)
+    pts = [{"fixed": True, "id": "origin", "pos": [0.0, 0.0]}]
+    index = {}
+
+    def pt(pid, link=None):
+        if pid not in index:
+            u, v = sk.points[pid]
+            pos = [-u * 1000 if flip else u * 1000, v * 1000]
+            p = {"fixed": True, "id": f"p{len(pts)}", "pos": pos}
+            if link is not None:
+                p["link"] = link
+            index[pid] = len(pts)
+            pts.append(p)
+        return index[pid]
+
+    n_out = len(sk.circles)
+    curves, links, offsets, cons, params = [], [], [], [], []
+    for i, e in enumerate(plan):
+        c = pt(e["ctr"], f"j{i + 1}")
+        sid = f"c{n_out + i + 1}"
+        curves.append({"c": c, "construction": True, "id": sid, "link": f"j{i + 1}",
+                       "r": e["radius"] * 1000, "type": "circle"})
+        links.append({"id": f"j{i + 1}", "kind": "project",
+                      "source": {"curve": e["src_curve"], "sketch": e["src_sketch"], "type": "sketch_curve"}})
+        offsets.append({"closed": True, "distance": e["distance"], "outputs": [e["out"]], "sources": [[sid, True]]})
+        cons.append({"id": f"k{i + 1}", "output": e["out"], "param": e["param"],
+                     "reverse": e["reverse"], "type": "offset_distance", "value": e["value"]})
+        params.append({"name": e["param"], "expr": repr(e["value"]), "model": True, "unit": "mm"})
+    for e in plan:
+        n = e["n"]
+        curves.append({"c": pt(e["ctr"]), "construction": n in sk.construction_circles,
+                       "id": e["out"], "r": e["out_radius"] * 1000, "type": "circle"})
+    plane = {"type": "custom", "plane": {"origin": [c * 1000 for c in t], "x_dir": list(x), "y_dir": list(y)}}
+    sk.params = params
+    body = {"constraints": cons, "curves": curves, "links": links, "offsets": offsets, "points": pts,
+            "counters": {"a": 0, "c": len(curves), "j": len(links), "k": len(cons), "l": 0, "p": len(pts) - 1}}
+    return {"id": fid, "name": sk.name, "plane": plane, "suppressed": False, "type": "sketch", "sketch": body}
+
+
 def sketch_feature(sk: Sketch, fid: int, constraints: bool = True) -> dict:
     """A SolidCraft sketch feature: the sketch on a custom plane (origin, x and y directions in
     model space, mm), its points and curves."""
@@ -26,6 +152,10 @@ def sketch_feature(sk: Sketch, fid: int, constraints: bool = True) -> dict:
         sk.problems.append("sketch_feature: no plane reference found, written on the default frame")
         sk.planes.append((((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)), (0.0, 0.0, 0.0),
                            "no plane reference: default frame"))
+    if constraints:
+        plan = _edge_offset_plan(sk)
+        if plan:
+            return _offset_sketch_feature(sk, fid, plan)
     (x, y, _n), t = sk.plane
     if getattr(sk, "flip_frame", False):
         # the same right-handed frame turned a half turn about its normal: SolidWorks writes a
@@ -1056,6 +1186,8 @@ def relation_constraints(sk: Sketch, index: dict, curves: list) -> list:
     # relation's own geometry check then decides whether its handle means such a record
     want = set()
     for _t, groups in sk.relations:
+        if _t == 16:        # OFFSETEDGE: its handles are entity handles, not this sketch's curves
+            continue
         for g in groups:
             for kind, hid in g:
                 if kind in ("line", "arc"):
@@ -1359,6 +1491,8 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                 continue
             at = face_of.get(g.name)
             body = next((x["body_names"][0] for x in out if x.get("body_names")), None)
+            if not (at and body) and getattr(sk2, "edge_offsets", None):
+                sk2.proj_sources = _proj_sources(sk2, out)
             out.append(face_sketch(g.name, nid, at, body) if at and body else sketch_feature(sk2, nid, constraints))
             g.sketch.params = sk2.params
             g.sketch.relations_written = max(g.sketch.relations_written, sk2.relations_written)
@@ -1380,6 +1514,8 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                 return d
             at = face_of.get(f.name)
             body = next((g["body_names"][0] for g in out if g.get("body_names")), None)
+            if not (at and body) and getattr(sk, "edge_offsets", None):
+                sk.proj_sources = _proj_sources(sk, out)
             out.append(face_sketch(f.name, nid, at, body) if at and body else sketch_feature(sk, nid, constraints))
             ids[f.name] = nid; sk_of[f.name] = sk
             f.sketch.params = sk.params   # (a copy with an arc turned holds them)

@@ -263,6 +263,20 @@ pub fn renumbered_features(built: &Value, base_id: i64) -> Vec<Value> {
                 .collect();
             g["features"] = json!(mapped);
         }
+        if let Some(links) = g.pointer("/sketch/links").and_then(Value::as_array).cloned() {
+            // a projection link names the sketch feature whose curve it projects
+            let mapped: Vec<Value> = links
+                .iter()
+                .map(|ln| {
+                    let mut ln = ln.clone();
+                    if let Some(s) = ln.get("source").and_then(|src| src.get("sketch")).and_then(Value::as_i64) {
+                        ln["source"]["sketch"] = json!(remap.get(&s).copied().unwrap_or(s));
+                    }
+                    ln
+                })
+                .collect();
+            g["sketch"]["links"] = json!(mapped);
+        }
         g["component"] = json!(1);
         feats_out.push(g);
     }

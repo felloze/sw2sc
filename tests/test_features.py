@@ -771,6 +771,115 @@ class FeatureClassTests(unittest.TestCase):
         self.assertTrue(features._is_fillet_class("Fillet_c", None))
 
 
+class EdgeOffsetTests(unittest.TestCase):
+    """Offset Entities of arcs outside the sketch (a previous sketch's circle or a model edge):
+    the offset's source is backed up in the sketch and an OFFSETEDGE relation (type 16) pairs it
+    with the offset circle; the sketch is written as SolidCraft's own offset, the source a
+    project link to the earlier sketch's circle."""
+
+    RIM_U, CTR_U = (0.0004781523779815177, 0.0060461858523613695), (0.0, 0.005900000000000001)
+    R_OUT = 0.00047500000000000054
+
+    @classmethod
+    def blk(cls, handle_id, rim, center):
+        import struct
+        return (b"\xc7\xcf\xff\xff" * 3 + bytes(4) + struct.pack("<I", 13000) + bytes(16)
+                + b"\xee\x80" + struct.pack("<dd", *rim) + bytes(8)
+                + b"\xee\x80" + struct.pack("<dd", *rim) + bytes(8)
+                + b"\xee\x80" + struct.pack("<dd", *center) + bytes(8)
+                + b"\xec\x81" + struct.pack("<H", handle_id) + b"\xff" * 4 + bytes(4) + struct.pack("<d", 0.000025))
+
+    def lower_sketch(self):
+        sk = sketch({8: (0, 5.9), 19: (0, 3.0)}, circles=[(8, self.R_OUT), (19, self.R_OUT)])
+        sk.dims = [("D1", "sgOffsetDim", 0.000025, []), ("D2", "sgOffsetDim", 0.000025, [])]
+        sk.proj_sources = {"c1": (7, "c2"), "c2": (7, "c1")}
+        sk.edge_offsets = [
+            {"out": "c1", "center": self.CTR_U, "radius": 0.0005000000000000006, "dist": 0.000025},
+            {"out": "c2", "center": (0.0, 0.003000000000000001), "radius": 0.0005, "dist": 0.000025},
+        ]
+        return sk
+
+    def test_offset_dims_are_read_from_the_offset_class_record(self):
+        from sw2sc import sketchread
+        blk = (b"\xff\xff\x01\x00\x0b\x00sgOffsetDim" + b"\x04\x81\x04\x80" + parameter_record("D1", 0.000025)
+               + b"\x04\x81\x04\x80" + parameter_record("D2", 0.000025) + self.blk(2, self.RIM_U, self.CTR_U))
+        sk = sketch({8: (0, 5.9)}, circles=[(8, self.R_OUT)])
+        sk.curve_of = {("arc", 3): "c1"}
+        sk.relations = [(16, [[("arc", 2), ("arc", 3)]])]
+        sketchread._link_edge_offsets(blk, sk, 0, len(blk))
+        self.assertEqual([(d[0], d[1], round(d[2], 9), d[3]) for d in sk.dims],
+                         [("D1", "sgOffsetDim", 0.000025, []), ("D2", "sgOffsetDim", 0.000025, [])])
+
+    def test_backed_up_source_arc_is_read(self):
+        blk = self.blk(2, self.RIM_U, self.CTR_U)
+        arcs = features._backed_up_arcs(blk, 0, len(blk))
+        self.assertEqual(set(arcs), {2})
+        center, radius, dist = arcs[2]
+        self.assertEqual(center, self.CTR_U)
+        self.assertAlmostEqual(radius, 0.0005, places=9)
+        self.assertAlmostEqual(dist, 0.000025, places=12)
+
+    def test_offset_relation_sources_the_output_circle(self):
+        from sw2sc import sketchread
+        blk = self.blk(2, self.RIM_U, self.CTR_U)
+        sk = sketch({8: (0, 5.9)}, circles=[(8, self.R_OUT)])
+        sk.curve_of = {("arc", 3): "c1"}
+        sk.relations = [(16, [[("arc", 2), ("arc", 3)]])]
+        sketchread._link_edge_offsets(blk, sk, 0, len(blk))
+        self.assertEqual(len(sk.edge_offsets), 1)
+        e = sk.edge_offsets[0]
+        self.assertEqual((e["out"], e["center"]), ("c1", self.CTR_U))
+        self.assertAlmostEqual(e["radius"] - self.R_OUT, 0.000025, places=9)
+
+    def test_edge_offset_sketch_is_written_as_a_solidcraft_offset(self):
+        sk = self.lower_sketch()
+        g = features.sketch_feature(sk, 3)
+        body = g["sketch"]
+        self.assertEqual(body["links"], [
+            {"id": "j1", "kind": "project", "source": {"curve": "c2", "sketch": 7, "type": "sketch_curve"}},
+            {"id": "j2", "kind": "project", "source": {"curve": "c1", "sketch": 7, "type": "sketch_curve"}},
+        ])
+        self.assertEqual([(o["outputs"], o["sources"], o["distance"]) for o in body["offsets"]],
+                         [(["c1"], [["c3", True]], 0.025), (["c2"], [["c4", True]], 0.025)])
+        self.assertEqual([(c["type"], c["output"], c["param"], c["value"], c["reverse"]) for c in body["constraints"]],
+                         [("offset_distance", "c1", "S_D1", 0.025, False), ("offset_distance", "c2", "S_D2", 0.025, False)])
+        self.assertEqual([(p["name"], p["expr"]) for p in sk.params], [("S_D1", "0.025"), ("S_D2", "0.025")])
+        curves = {c["id"]: c for c in body["curves"]}
+        self.assertEqual(set(curves), {"c1", "c2", "c3", "c4"})
+        self.assertTrue(curves["c3"]["construction"] and curves["c3"]["link"] == "j1")
+        self.assertAlmostEqual(curves["c3"]["r"], 0.5, places=9)
+        self.assertAlmostEqual(curves["c1"]["r"], 0.475, places=9)
+        self.assertEqual(curves["c1"]["c"], curves["c3"]["c"])     # the offset shares its source's centre
+        pts = body["points"]
+        self.assertEqual([(p["id"], p["fixed"], p.get("link")) for p in pts],
+                         [("origin", True, None), ("p1", True, "j1"), ("p2", True, "j2")])
+        self.assertEqual([p["pos"] for p in pts[1:]], [[0.0, 5.9], [0.0, 3.0]])
+        self.assertEqual(body["counters"], {"a": 0, "c": 4, "j": 2, "k": 2, "l": 0, "p": 2})
+        self.assertEqual(features.profile_loops(sk), [["c1"], ["c2"]])
+
+    def test_offset_source_resolves_to_the_earlier_sketch_circle(self):
+        src = sketch({2: (0, 5.9), 3: (0, 3.0)}, circles=[(2, 0.0005), (3, 0.0005)])
+        src.name = "S2"
+        low = self.lower_sketch()
+        low.name = "S3"
+        f2 = features.Feature("sketch", "S2", 0, features.SKETCH, sketch=src)
+        f3 = features.Feature("sketch", "S3", 0, features.SKETCH, sketch=low)
+        d = features.design("p", [f2, f3], {})
+        g = next(x for x in d["features"] if x["name"] == "S3")
+        self.assertEqual([l["source"] for l in g["sketch"]["links"]], [
+            {"curve": "c1", "sketch": 1, "type": "sketch_curve"},
+            {"curve": "c2", "sketch": 1, "type": "sketch_curve"},
+        ])
+        self.assertIn("S3_D1", [p["name"] for p in d["params"]])
+
+    def test_offset_without_its_source_stays_a_plain_sketch(self):
+        sk = self.lower_sketch()
+        sk.proj_sources = {"c1": (7, "c2")}       # the second source did not resolve
+        g = features.sketch_feature(sk, 3)
+        self.assertNotIn("offsets", g["sketch"])
+        self.assertIn("c1", {c["id"] for c in g["sketch"]["curves"]})
+
+
 class RealPartTests(unittest.TestCase):
     def read(self, path):
         if not os.path.isfile(path):
@@ -841,6 +950,24 @@ class RealPartTests(unittest.TestCase):
         self.assertEqual([c["param"] for c in dims], ["Sketch2_D4"])
         loop = next(f for f in d["features"] if f["type"] == "extrude")["profiles"]["loops"][0]
         self.assertTrue(set(loop) <= set(sk["offsets"][0]["outputs"]))
+
+    def test_armature_cut_sketch_offsets_its_source_circles(self):
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                            "plugin", "package", "sw2sc", "tests", "衔铁.SLDPRT")
+        if not os.path.isfile(path):
+            self.skipTest("private part not copied")
+        from sw2sc import solidcraft, verify
+        if not verify.find_cli():
+            self.skipTest("solidcraft-cli not found")
+        d, _rep = solidcraft.convert(path)
+        sk = next(f for f in d["features"] if f["name"] == "草图3")["sketch"]
+        self.assertEqual([(c["param"], c["type"]) for c in sk["constraints"] if c.get("param")],
+                         [("草图3_D1", "offset_distance"), ("草图3_D2", "offset_distance")])
+        self.assertEqual([o["outputs"] for o in sk["offsets"]], [["c1"], ["c2"]])
+        src = next(f for f in d["features"] if f["name"] == "草图2")
+        self.assertEqual([(l["source"]["sketch"], l["source"]["curve"]) for l in sk["links"]],
+                         [(src["id"], "c2"), (src["id"], "c1")])
+        self.assertEqual([p["name"] for p in d["params"] if p["name"].startswith("草图3_")], ["草图3_D1", "草图3_D2"])
 
     def test_unconverted_features_keep_their_place(self):
         f = self.read(os.path.join(DOCS, "Part B.SLDPRT"))

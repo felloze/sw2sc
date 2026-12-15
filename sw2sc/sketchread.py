@@ -382,6 +382,7 @@ def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned:
     _recover_relation_lines(b, sk, s, e)
     _recover_axis_operands(b, sk, s, e)
     _centres_from_relations(sk)
+    _link_edge_offsets(b, sk, s, e)
     return tags, listed
 
 
@@ -1714,6 +1715,105 @@ def _read_relations(b: bytes, tags: dict, sk: Sketch, s: int, e: int) -> None:
         if cur:
             groups.append(cur)
         sk.relations.append((m.group(1)[0], groups))
+
+
+def _backed_up_arcs(b: bytes, s: int, e: int) -> dict:
+    """The source arcs an Offset Entities of a model edge or another sketch's curve keeps in
+    the sketch (`moArcBackedUpData_c`): the arc's rim point (written twice), its centre, then the
+    `sgEntHandle` of the source with the offset distance. Returns handle id -> (centre, radius,
+    distance); `distance` is None where the record has none.
+
+    The class is declared inline at its first record and tagged afterwards, so blocks are found
+    by the header every backed-up record carries (three -12345 sentinels and the version 13000),
+    not by the class name."""
+    out = {}
+    sig = b"\xc7\xcf\xff\xff" * 3
+    heads = [m.end() for m in re.finditer(re.escape(sig), b[s:e])]
+    for n, at in enumerate(heads):
+        at += s
+        end = min(e, at + 400, s + heads[n + 1] if n + 1 < len(heads) else e)
+        points = []
+        k = at
+        while k < end:
+            k = b.find(b"\xee\x80", k, end)
+            if k < 0:
+                break
+            if k + 18 <= len(b):
+                x, y = struct.unpack_from("<dd", b, k + 2)
+                if math.isfinite(x) and math.isfinite(y) and abs(x) < 100 and abs(y) < 100:
+                    points.append((x, y))
+                    k += 18
+                    continue
+            k += 1
+        h = re.search(rb"\xec\x81(..)\xff\xff\xff\xff\x00\x00\x00\x00", b[at:end], re.S)
+        uniq = list(dict.fromkeys(points))
+        if h and len(uniq) >= 2:
+            hid = struct.unpack("<H", h.group(1))[0]
+            dist = None
+            if at + h.end() + 8 <= len(b):
+                d = struct.unpack_from("<d", b, at + h.end())[0]
+                if math.isfinite(d) and 0 < abs(d) < 1:
+                    dist = abs(d)
+            center, rim = uniq[-1], uniq[0]
+            radius = math.dist(center, rim)
+            if radius > TOL:
+                out[hid] = (center, radius, dist)
+    return out
+
+
+def _link_edge_offsets(b: bytes, sk: Sketch, s: int, e: int) -> None:
+    """OFFSETEDGE relations (type 16): an offset circle and the arc it was offset from, whose
+    geometry the sketch backs up (a model edge or another sketch's curve is not among its own
+    curves). Kept when the source arc is concentric with the output circle and their radii
+    differ by the offset distance: (output curve id, source centre, radius, distance)."""
+    sk.edge_offsets = []
+    arcs = _backed_up_arcs(b, s, e)
+    if not arcs:
+        return
+    P = sk.points
+    for t, groups in sk.relations:
+        if t != 16:
+            continue
+        for g in groups:
+            if len(g) != 2 or any(k not in ("arc", "line") for k, _h in g):
+                continue
+            hs = [h for _k, h in g]
+            if len(set(hs)) != 2:
+                continue
+            outs = [(h, sk.curve_of.get(("arc", h)) or sk.curve_of.get(("line", h))) for h in hs]
+            outs = [(h, cid) for h, cid in outs if cid and cid.startswith("c")]
+            if len(outs) != 1:
+                continue
+            h_out, cid = outs[0]
+            h_src = next(h for h in hs if h != h_out)
+            if h_src not in arcs:
+                continue
+            center, radius, dist = arcs[h_src]
+            n = int(cid[1:]) - 1
+            if not (0 <= n < len(sk.circles)):
+                continue
+            ctr, r_out = sk.circles[n]
+            if ctr not in P or math.dist(P[ctr], center) > 1e-7:
+                continue
+            if dist is not None and abs(abs(radius - r_out) - dist) > 1e-7:
+                continue
+            sk.edge_offsets.append({"out": cid, "center": center, "radius": radius, "dist": dist})
+    if not sk.edge_offsets:
+        return
+    # the offset dimensions: the D… parameters the sketch records after its sgOffsetDim class
+    # (kept out of the general dimension reader: in sketches mixing offset dims with others the
+    # class boundaries there would re-attribute the others)
+    have = {d[0] for d in sk.dims}
+    for m in re.finditer(b"sgOffsetDim", b[s:e]):
+        at = s + m.start()
+        for j, nm in _parameter_records(b, at, min(e, at + 400)):
+            if nm in have:
+                continue
+            v = _param_value(b, max(0, j - 2))
+            if v is None or not 0 < abs(v) < 1:
+                continue
+            sk.dims.append((nm, "sgOffsetDim", v, []))
+            have.add(nm)
 
 
 # KeyWords' feature types (SolidWorks localizes them) for classes a feature can be recovered as

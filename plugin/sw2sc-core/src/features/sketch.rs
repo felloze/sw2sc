@@ -8,7 +8,7 @@ use indexmap::IndexMap;
 use regex::bytes::Regex;
 
 use super::planes::{finditer, utf16};
-use super::{f64_at, find_in, u16_at, u32_at, Dim, Handle, Relation, Sketch, SketchText, TOL};
+use super::{f64_at, find_in, u16_at, u32_at, Dim, EdgeOffset, Handle, Relation, Sketch, SketchText, TOL};
 
 /// Class tag (`0x8000 | number`) -> class name.
 pub type Tags = HashMap<u32, String>;
@@ -395,7 +395,153 @@ fn read_sketch_once(
     recover_relation_lines(b, sk, s, e);
     recover_axis_operands(sk);
     centres_from_relations(sk);
+    link_edge_offsets(b, sk, s, e);
     (tags, listed)
+}
+
+/// The source arcs an Offset Entities of a model edge or another sketch's curve keeps in the
+/// sketch (`moArcBackedUpData_c`): the arc's rim point (written twice), its centre, then the
+/// `sgEntHandle` of the source with the offset distance (see the Python `_backed_up_arcs`).
+/// Returns handle id -> (centre, radius, distance). The class is declared inline once and tagged
+/// afterwards, so blocks are found by the header every backed-up record carries (three -12345
+/// sentinels and the version 13000).
+fn backed_up_arcs(b: &[u8], s: usize, e: usize) -> HashMap<u16, ((f64, f64), f64, Option<f64>)> {
+    let mut out = HashMap::new();
+    let sig: Vec<u8> = [0xc7u8, 0xcf, 0xff, 0xff].repeat(3);
+    let mut heads: Vec<usize> = Vec::new();
+    let mut from = s;
+    while let Some(m) = find_in(b, &sig, from, e) {
+        heads.push(m + sig.len());
+        from = m + 1;
+    }
+    for n in 0..heads.len() {
+        let at = heads[n];
+        let mut end = (at + 400).min(e).min(b.len());
+        if n + 1 < heads.len() {
+            end = end.min(heads[n + 1]);
+        }
+        let mut points: Vec<(f64, f64)> = Vec::new();
+        let mut k = at;
+        while k < end {
+            let Some(p) = find_in(b, &[0xee, 0x80], k, end) else { break };
+            if p + 18 <= b.len() {
+                let (x, y) = (f64_at(b, p + 2), f64_at(b, p + 10));
+                if x.is_finite() && y.is_finite() && x.abs() < 100.0 && y.abs() < 100.0 {
+                    points.push((x, y));
+                    k = p + 18;
+                    continue;
+                }
+            }
+            k = p + 1;
+        }
+        let mut hid: Option<u16> = None;
+        let mut dist: Option<f64> = None;
+        let mut pos = at;
+        while let Some(p) = find_in(b, &[0xec, 0x81], pos, end) {
+            if p + 12 <= b.len() && b[p + 4..p + 8] == [0xff; 4] && b[p + 8..p + 12] == [0u8; 4] {
+                hid = Some(u16_at(b, p + 2));
+                if p + 20 <= b.len() {
+                    let d = f64_at(b, p + 12);
+                    if d.is_finite() && d != 0.0 && d.abs() < 1.0 {
+                        dist = Some(d.abs());
+                    }
+                }
+                break;
+            }
+            pos = p + 1;
+        }
+        let mut uniq: Vec<(f64, f64)> = Vec::new();
+        for pt in &points {
+            if !uniq.contains(pt) {
+                uniq.push(*pt);
+            }
+        }
+        if let Some(h) = hid {
+            if uniq.len() >= 2 {
+                let (center, rim) = (uniq[uniq.len() - 1], uniq[0]);
+                let radius = hypot(center, rim);
+                if radius > TOL {
+                    out.insert(h, (center, radius, dist));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// OFFSETEDGE relations (type 16): an offset circle and the arc it was offset from, whose geometry
+/// the sketch backs up (a model edge or another sketch's curve is not among its own curves). Kept
+/// when the source arc is concentric with the output circle and their radii differ by the offset
+/// distance; the offset dimensions are the D… parameters after the sketch's `sgOffsetDim` class
+/// record (see the Python `_link_edge_offsets`).
+fn link_edge_offsets(b: &[u8], sk: &mut Sketch, s: usize, e: usize) {
+    sk.edge_offsets.clear();
+    let arcs = backed_up_arcs(b, s, e);
+    if arcs.is_empty() {
+        return;
+    }
+    let mut found: Vec<EdgeOffset> = Vec::new();
+    for rel in &sk.relations {
+        if rel.kind != 16 {
+            continue;
+        }
+        for g in &rel.groups {
+            if g.len() != 2 || !g.iter().all(|h| h.cls == "arc" || h.cls == "line") {
+                continue;
+            }
+            let hs: Vec<u16> = g.iter().map(|h| h.id as u16).collect();
+            if hs[0] == hs[1] {
+                continue;
+            }
+            let outs: Vec<(u16, String)> = hs
+                .iter()
+                .map(|&h| {
+                    let cid = sk.curve_of.get(&("arc".to_string(), h)).or_else(|| sk.curve_of.get(&("line".to_string(), h))).cloned();
+                    (h, cid)
+                })
+                .filter_map(|(h, cid)| cid.filter(|c| c.starts_with('c')).map(|c| (h, c)))
+                .collect();
+            if outs.len() != 1 {
+                continue;
+            }
+            let (h_out, cid) = &outs[0];
+            let h_src = *hs.iter().find(|h| *h != h_out).unwrap();
+            let Some(&(center, radius, dist)) = arcs.get(&h_src) else { continue };
+            let Some(n) = cid[1..].parse::<usize>().ok().and_then(|n| n.checked_sub(1)) else { continue };
+            let Some(&(ctr, r_out)) = sk.circles.get(n) else { continue };
+            let Some(&cpt) = sk.points.get(&ctr) else { continue };
+            if hypot(cpt, center) > 1e-7 {
+                continue;
+            }
+            if let Some(d) = dist {
+                if ((radius - r_out).abs() - d).abs() > 1e-7 {
+                    continue;
+                }
+            }
+            found.push(EdgeOffset { out: cid.clone(), center, radius, dist });
+        }
+    }
+    if found.is_empty() {
+        return;
+    }
+    let mut have: HashSet<String> = sk.dims.iter().map(|d| d.name.clone()).collect();
+    let mut from = s;
+    while let Some(m) = find_in(b, b"sgOffsetDim", from, e) {
+        from = m + 1;
+        let stop = (m + 400).min(e);
+        for (j, nm) in parameter_records(b, m, stop) {
+            if have.contains(&nm) {
+                continue;
+            }
+            let Some(v) = param_value(b, j.saturating_sub(2)) else { continue };
+            if !(v != 0.0 && v.abs() < 1.0) {
+                continue;
+            }
+            sk.dims.push(Dim { name: nm.clone(), cls: "sgOffsetDim".into(), value: v, handles: vec![] });
+            have.insert(nm);
+        }
+    }
+    sk.edge_offsets = found;
 }
 
 /// Projected model edges SolidWorks stored with a dimension's attachment (F-038): two
@@ -2843,6 +2989,67 @@ mod tests {
         sk.srec_geom.insert(("arc".into(), 2), (4, 4, Some(3)));
         circles_from_records(&mut sk);
         assert_eq!(sk.circles, vec![(1, 0.010)]);
+    }
+
+    /// A backed-up source arc block: the header every backed-up record carries, three `ee 80`
+    /// points (rim twice, centre) and the source's `sgEntHandle` with its offset distance.
+    fn backed_up_block(handle_id: u16, rim: (f64, f64), center: (f64, f64)) -> Vec<u8> {
+        let mut v: Vec<u8> = [0xc7u8, 0xcf, 0xff, 0xff].repeat(3);
+        v.extend_from_slice(&[0u8; 4]);
+        v.extend_from_slice(&13000u32.to_le_bytes());
+        v.extend_from_slice(&[0u8; 16]);
+        for pt in [rim, rim, center] {
+            v.extend_from_slice(&[0xee, 0x80]);
+            v.extend_from_slice(&pt.0.to_le_bytes());
+            v.extend_from_slice(&pt.1.to_le_bytes());
+            v.extend_from_slice(&[0u8; 8]);
+        }
+        v.extend_from_slice(&[0xec, 0x81]);
+        v.extend_from_slice(&handle_id.to_le_bytes());
+        v.extend_from_slice(&[0xff; 4]);
+        v.extend_from_slice(&[0u8; 4]);
+        v.extend_from_slice(&0.000025f64.to_le_bytes());
+        v
+    }
+
+    fn dim_param(name: &str, value: f64) -> Vec<u8> {
+        let mut v = vec![0xff, 0xfe, 0xff, name.len() as u8];
+        for c in name.encode_utf16() {
+            v.extend_from_slice(&c.to_le_bytes());
+        }
+        v.extend_from_slice(&[0u8; 8]);
+        v.extend_from_slice(&[0xff; 4]);
+        v.extend_from_slice(&[0u8; 4]);
+        v.extend_from_slice(&[0xff, 0xfe, 0xff, 0x00, 0x00, 0x00]);
+        v.extend_from_slice(&value.to_le_bytes());
+        v
+    }
+
+    #[test]
+    fn edge_offset_relation_links_its_backed_up_source_and_dims() {
+        let rim = (0.0004781523779815177, 0.0060461858523613695);
+        let center = (0.0, 0.005900000000000001);
+        let mut b: Vec<u8> = b"\xff\xff\x01\x00\x0b\x00sgOffsetDim".to_vec();
+        b.extend_from_slice(&[0x04, 0x81, 0x04, 0x80]);
+        b.extend_from_slice(&dim_param("D1", 0.000025));
+        b.extend_from_slice(&[0x04, 0x81, 0x04, 0x80]);
+        b.extend_from_slice(&dim_param("D2", 0.000025));
+        b.extend_from_slice(&backed_up_block(2, rim, center));
+        let mut sk = Sketch::new("S", 0);
+        sk.points.insert(8, center);
+        sk.circles.push((8, 0.00047500000000000054));
+        sk.curve_of.insert(("arc".into(), 3), "c1".into());
+        sk.relations.push(Relation { kind: 16, groups: vec![vec![
+            Handle { cls: "arc".into(), id: 2 },
+            Handle { cls: "arc".into(), id: 3 },
+        ]] });
+        link_edge_offsets(&b, &mut sk, 0, b.len());
+        assert_eq!(sk.edge_offsets.len(), 1);
+        let e = &sk.edge_offsets[0];
+        assert_eq!((e.out.as_str(), e.center), ("c1", center));
+        assert!((e.radius - 0.0005).abs() < 1e-9);
+        let dims: Vec<(&str, &str)> = sk.dims.iter().map(|d| (d.name.as_str(), d.cls.as_str())).collect();
+        assert_eq!(dims, [("D1", "sgOffsetDim"), ("D2", "sgOffsetDim")]);
     }
 }
 

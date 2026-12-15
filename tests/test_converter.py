@@ -54,6 +54,19 @@ class TransformTests(unittest.TestCase):
         self.assertEqual(out[3]["features"], [5, 6])
         self.assertEqual(out[4]["edge_names"], ["F5:top@F7.1|F5:side:l1@F6.2"])
 
+    def test_projection_link_source_follows_the_renumbering(self):
+        built = {"features": [
+            {"id": 1, "name": "Sketch1", "type": "sketch",
+             "sketch": {"points": [], "curves": [], "constraints": []}},
+            {"id": 2, "name": "Sketch2", "type": "sketch", "sketch": {
+                "points": [], "curves": [], "constraints": [],
+                "links": [{"id": "j1", "kind": "project",
+                           "source": {"type": "sketch_curve", "sketch": 1, "curve": "c1"}}]}},
+        ]}
+        out = solidcraft._renumbered_features(built, 10, 1)
+        self.assertEqual(out[1]["sketch"]["links"][0]["source"]["sketch"], 10)
+        self.assertEqual(built["features"][1]["sketch"]["links"][0]["source"]["sketch"], 1)
+
 
 class LinkContractTests(unittest.TestCase):
     def test_linked_geometry_uses_the_parent_tree(self):

@@ -239,6 +239,11 @@ pub struct Sketch {
     pub params: Vec<serde_json::Value>,
     /// Offset loops: {loop, sources, param, value} (SolidCraft ids).
     pub offsets: Vec<serde_json::Value>,
+    /// Offset Entities of arcs outside the sketch (OFFSETEDGE): the offset circle, its source arc
+    /// (centre, radius) backed up in the sketch and the offset distance.
+    pub edge_offsets: Vec<EdgeOffset>,
+    /// An edge offset's output curve id -> (the sketch feature id, curve id) it projects.
+    pub proj_sources: HashMap<String, (i64, String)>,
     /// A later feature has taken its plane reference.
     pub used: bool,
     /// Which candidate plane the design uses.
@@ -268,6 +273,16 @@ pub struct Handle {
 pub struct Relation {
     pub kind: u32,
     pub groups: Vec<Vec<Handle>>,
+}
+
+/// One OFFSETEDGE offset circle: `out` its curve id, the source arc (a model edge's or another
+/// sketch's curve) the sketch backs up as `center`/`radius`, and the distance beside it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EdgeOffset {
+    pub out: String,
+    pub center: (f64, f64),
+    pub radius: f64,
+    pub dist: Option<f64>,
 }
 
 fn same_frame(a: &Frame, b: &Frame) -> bool {

@@ -7,7 +7,69 @@
 
 ---
 
-## 0. 2026-12-15 继续
+## 0. 2026-12-15 续 2：草图偏移（OFFSETEDGE）写成 SolidCraft 原生偏移
+
+- 用户指出 `衔铁.SLDPRT` 的拉伸切除草图（`草图3`）在 SLDPRT 里是用 **Offset Entities（偏移）**
+  画的，要求设计里也用 SolidCraft 草图的偏移，而不是两个无约束的圆。查文件：`草图3` 两圆
+  r=0.475 是 `草图2` 两圆 r=0.5 向内偏移 0.025 mm 的结果——草图流里有两条
+  `OFFSETEDGE`（type 16）关系把偏移圆和源弧配对，每个偏移圆后面有一份
+  `moArcBackedUpData_c`（源弧的 rim 点×2、圆心、`sgEntHandle` 源句柄 + 偏移距离 2.5e-5），
+  以及 `sgOffsetDim` 类的两个尺寸 D1/D2 = 0.025 mm（KeyWords 显示 0.03）。
+  之前 `sgOffsetDim` 不在 `_DIM_CLASSES` 里（只有 `sgSkOffsetDim`），备份的源弧也没人读，
+  所以 `sk.dims`/关系都为空，草图输出就是没约束的两个圆，另加两条由 type 16 句柄与
+  `srec_geom` id 巧合撞上而物化出来的无意义构造弧。
+- 读（Python `sketchread.py` + Rust `features/sketch.rs`）：
+  - `_link_edge_offsets` / `link_edge_offsets`：只认 type 16 + 备份源弧。扫描
+    `moArcBackedUpData_c` 块用该记录自带头（三个 `-12345` + 版本 13000；类名只在第一个
+    记录内联出现，后续实例只有 tag 0x8318，不能靠名字找）→ 取 rim 点（写两次）与圆心、
+    随后的 `sgEntHandle` 句柄与距离；每个 type 16 关系里能在 `curve_of` 解析成圆的是输出圆，
+    另一个句柄查备份表得源圆；要求源圆与输出圆同心、半径差等于距离（1e-7 容差）才收，
+    记入 `sk.edge_offsets`。仅在此非空时，再读该草图 `sgOffsetDim` 类名后 400 字节内的
+    D… 参数为 `('D1','sgOffsetDim',0.025,[])` 尺寸（**不把 sgOffsetDim 加进 `_DIM_CLASSES`**：
+    在 `4102EA NO静簧` 这类混用偏移尺寸与普通尺寸的草图里会重排类边界，把本来读对的
+    D2 角度 / D4 竖直距离覆盖掉——已避开）。
+  - `relation_constraints` 里 type 16 不再把其句柄当曲线 record 去物化构造线/弧（它们只是
+    entity handle 编号撞上 `srec_geom` id；`4102E骨架` 草图5、`NO静簧` 草图19、`轭铁` 草图7
+    因此少了几条无意义的构造曲线，约束/点不变）。
+  - `_proj_sources` / `proj_sources`（`design.py` / `design.rs`）：在 `design()` 生成草图前，
+    把每个偏移源圆（圆心、半径，模型空间 mm，经当前草图平面/`flip_frame` 变换）匹配到此前
+    已生成草图里的圆曲线，得到投影来源 `(sketch 特征 id, curve id)`；`草图3` 的源是 `草图2`
+    的 c2（上圆 (0,5.9)）与 c1（下圆 (0,3)）。
+- 写（`design.py` `_edge_offset_plan` + `_offset_sketch_feature`，Rust `design.rs`
+  `edge_offset_plan` + `offset_sketch_feature`）：当草图只由这些偏移圆组成、数量与 `sgOffsetDim`
+  尺寸一致且每个源都解析到时，直接输出 SolidCraft 原生偏移结构（不经过 CLI）：
+  - 源圆写成带 `project` link 的构造圆（`links[].source = {type:"sketch_curve", sketch:<源草图>, curve:<c?>}`，
+    点 `fixed:true` + `link`），即 SolidWorks 外部引用的对应物；
+  - 输出圆保持 `c1`/`c2`（`profile_loops` 不变），`offsets` 记 `{closed, distance, outputs, sources:[[源圆,true]]}`
+    `distance = 源半径-输出半径`（内偏为正）、`constraints` 记
+    `{type:"offset_distance", output, param:"草图3_D1", reverse:false, value:0.025}`，
+    `reverse = 输出半径 > 源半径`（外偏），参数 `草图3_D1/2` 进 `sk.params`；
+  - `_renumbered_features` / `renumbered_features` 同步重编号 `links[].source.sketch`。
+- 验证：
+  - `衔铁` Python 与 Rust(`convert_one`, CliEvaluator) 转换均采用特征树（6 features）；
+    两者 `草图3` 结构一致（仅浮点末位差）。SolidCraft CLI `sketch.inspect`：`dof 0`、
+    `fully_constrained true`、links/offsets/offset_distance 均被识别；`eval` 体积/面积
+    `29.077261056745 / 119.47245109330895`，无 timeline 错误；改 `草图3_D1=0.03` 体积变化，
+    改 `草图2_D3=1.2`（源圆直径）时源投影与偏移一起跟随变化。
+  - `plugin test`（临时目录 + 真实宿主）：衔铁 case 通过（1.69 s）；`plugin check` 0 error /
+    1 warning（memory 1024 MiB）。现有夹具 6 例中 5 过，`assembly_embedded` 失败
+    （`invalid type: null, expected a map`）——它在 HEAD（18f1230）上同样失败，本轮未动汇编路径。
+  - Python：新增 `EdgeOffsetTests`（6 个合成用例）+ 真实件用例 + 重编号用例；
+    全量套件 229 项，除 HEAD 上本来就失败的
+    `test_same_named_part_configuration_gets_a_suppress_column`（装配配置列，与本轮无关）外全过。
+    Rust `cargo test --release -p sw2sc-core --lib`：110 项通过（新增 3 个偏移用例）。
+  - 回归对照（HEAD worktree vs 当前，对桌面 8 个零件逐草图比较）：
+    `4102EA NO静簧`/`外壳`/`线圈`/`铁芯` 输出完全一致；`4102E骨架` 草图5、`NO静簧` 草图19、
+    `轭铁` 草图7 仅少上面的无意义构造曲线（约束/点一致）。
+- 未做/后续：`轭铁.SLDPRT` 草图7 是同款偏移圆（r0.475←r0.5，D1/D2=0.025，type 16 在
+  句柄 2/3、5/6 上），但源弧不是备份块而是草图里的构造圆（(2.5,-3.5) r0.5 有记录且无
+  0x81ec 句柄），本轮 `edge_offsets` 为空、保持原样（该件是钣金件，特征树本就不会重建）；
+  以后可从草图内构造圆/几何反推源圆来支持。另：插件 Rust 版 `草图2` 的尺寸比 Python 少
+  `草图2_D2`（distance 5.9），是本轮之前就有的差异，未处理。
+
+---
+
+## 0.1 2026-12-15 续 1：G9KC 与衔铁圆记录
 
 - 实际在用的 G9KC 文件是 `C:\Users\Miao\Desktop\G9KC测试座.SLDPRT`（旧文档写的是另一台机器的
   `C:\Users\qishu\...`）。这个文件的特征树只有 3 个凸台、4 个倒角，没有旧文档提到的

@@ -702,6 +702,15 @@ def _renumbered_features(built: dict, base: int, cid) -> list:
                 for n in g["edge_names"]]
         if isinstance(g.get("features"), list):   # a mirror's or pattern's features are feature ids
             g["features"] = [remap.get(x, x) if isinstance(x, int) else x for x in g["features"]]
+        body = g.get("sketch")
+        if isinstance(body, dict) and isinstance(body.get("links"), list):   # a projection of an earlier sketch
+            links = []
+            for ln in body["links"]:
+                src = ln.get("source") if isinstance(ln, dict) else None
+                if isinstance(src, dict) and isinstance(src.get("sketch"), int):
+                    ln = dict(ln, source=dict(src, sketch=remap.get(src["sketch"], src["sketch"])))
+                links.append(ln)
+            g["sketch"] = dict(body, links=links)
         if cid is not None:
             g["component"] = cid
         feats_out.append(g)
