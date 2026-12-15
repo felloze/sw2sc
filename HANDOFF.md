@@ -1,11 +1,105 @@
 # sw2sc-asm 交接文档
 
-日期：2026-12-14（提交于 2026-12-15 凌晨）  
+日期：2026-12-16  
 分支：`feature/asm-import`  
-基线：`b255ca3`（本轮同步与本文档在同一个提交中，提交号见 `git log`）  
+最近提交：`9d36d12`（已推送到 `origin/feature/asm-import`）  
 工作区：已跟踪源码已提交；`plugin/sw2sc.zip` 不入库。
 
 ---
+
+## 0. 2026-12-16 续 6：`挂钩` 圆角边映射与构造线；`测试座底座` 重建超时定位
+
+### 续 6.1 `挂钩.SLDPRT`（4 个特征）圆角重建失败
+
+- 现象：插件端导入后回退为内嵌实体，报告 "the tree's rebuild didn't match the solid"；
+  Python 转换却显示 6 特征匹配。真实保存实体与重建产物体积/面积只差
+  `5845.373 / 2958.673` vs `5844.524 / 2956.784`（在 0.1% 容差内），
+  所以 Python/CLI 的布尔差校验接受了错误设计，宿主逐面校验 `check_shape_by_faces`
+  发现面不匹配（`face check: no matching rebuilt face`）而拒绝。
+- 根因：SolidWorks 圆角边引用里的面号是草图内部实体号，需映射到我们的曲线 id `l1..l9`。
+  `fillets.solve` 只靠邻接关系反推，而这个 9 边封闭轮廓邻接高度对称，产生 36 个候选边集；
+  正确解排在第 25 组（索引 24），但 `MAX_SOLUTIONS=40` 枚举截断在前 20 组、
+  `MAX_FILLET_CHOICES=10` 只试前 10 个。排第 4 的错误候选把 `圆角1` 的两条水平边放到
+  `l3`（3 mm 边）上，实际 SolidWorks 在 `l9`（5 mm 边）上。
+- 修复：按用户选定方案 C 从记录解码映射：
+  - 拉伸特征的 `moFromSktEntSurfIdRep_c` 按轮廓链顺序列出侧面表面号；结合草图曲线
+    handle id 排序（升序循环移位，最大 cid 即闭合边排第一）并校验列表是 1..N 且构成闭环，
+    得到 `v -> curve id`。`挂钩` 解码为 `{2:l8, 3:l1, 1:l2, 9:l3, 8:l4, 7:l5, 5:l6, 6:l7, 4:l9}`，
+    与保存实体 kind 72 圆角面标签逐一吻合。
+  - 新增 `Feature.side_curves`（Python `sketchread._side_curves` / Rust
+    `features::read::side_curves`），`fillets.candidates` 的 `fixed` 映射直接绑定侧面，
+    不再猜测。`圆角1/2` 候选从 36/15 降为各 1 个，边集与保存实体一致；Python 体积/面积
+    `5844.52409092777 / 2956.7836153794833`，`same_shape_by_faces` True。
+  - 插件真实宿主端到端通过：2.27 s 采用特征树。
+
+### 续 6.2 `挂钩` 草图2 的辅助线被识别成实线
+
+- 用户指出截图中的 `草图2` 里几条线是辅助线。核查：SolidWorks 段记录中这些线的
+  `flag=0`（构造线），唯一的普通曲线是圆 `c1`（`flag=1`，段记录 `a==c` 为同一 rim 点）。
+  原 `_read_segments` 要求至少 2 条普通线/弧能匹配已读边，而完整圆点对没进 `pairs`，
+  导致整个段记录被丢弃，`l1/l2` 被写成实线穿过 `c1` 轮廓，SolidCraft 报
+  “由 c1 围成的轮廓现在被另一条曲线切断”。
+- 修复：Python `sketchread._read_segments` 与 Rust `features::sketch::read_segments`
+  把完整圆弧点加入匹配集合，校验条件改为 `normal` 非空且
+  `good >= min(2, len(normal)) && 2*good >= len(normal)`；仍保留防误读编号的约束。
+  新增 `tests/test_segments.py::CircleWithConstructionLines`。修复后 `草图2` 只有 `c1`
+  非构造，SolidCraft 时间线无警告，体积/面积不变，插件端到端 2.5 s 通过。
+
+### 续 6.3 `测试座底座.SLDPRT`（26 特征）重建超时（用户问是否沉台孔问题）
+
+- 结论：**不是沉台孔数据问题**；`M2 六角凹头螺钉的柱形沉头孔` 等孔特征已正常读出。
+  报错 `Tries: 0 / Timed out: true / no build to compare` 是搜索在到达完整设计前
+  300 s 预算耗尽。
+- 根因 1：`阵列(线性)1`/`阵列(线性)4` 的 `count2 = 1`（第二方向未使用），旧逻辑
+  `count2 != 0` 就枚举垂直方向，每个阵列多出约 40 组无效组合；每组都触发完整评估，
+  时间全耗在 阵列1 → 阵列4 → 镜向3 阶段。已修 Python `verify.py` 与 Rust `search.rs`：
+  `count2 <= 1` 不生成 dir2；顺带修复 Rust 阵列 `dir1` 用 `as i64` 截断斜向小数的问题。
+- 根因 2：`圆角1` 实际 32 条边（8 个小方孔 × 4 竖边），后 7 个孔由 阵列/镜向复制。
+  旧解析有两处错：
+  1. 切除特征（`moICE_c`）的侧面表号列表在 `moFromSktEnt3IntSurfIdRep_c`，之前只解析凸台用的
+     `moFromSktEntSurfIdRep_c`；新增 `_surface_ids_3int`（首条条目紧跟类名两字节垫片、
+     后续步长 28 字节），`切除-拉伸1` 表面号 `[2,4,3,1]` 正确映射到 `l4,l3,l1,l2`。
+  2. 圆角边选择里的 pattern/mirror 修饰引用（`moMirPatternSurfIdRep_c` /
+     `moLPatternSurfIdRep_c`，其 stamp 后的字段是下一个 class tag 而非面号）被旧
+     `_edge_refs` 当普通面引用，32 条边四元组分组错位；现在过滤 `v >= 0x8000` 的修饰引用。
+     另外 SolidCraft 复制面名带 `@F<feature>.<instance>` 后缀，`fillets` 解析时先剥离后缀，
+     再按基础面匹配。
+- 验证：手工构造正确方向/阵列/镜向前缀验证，`圆角1` 候选能给出 32 条边（之前 0）；
+  `挂钩` 端到端回归通过；Rust `cargo test --release -p sw2sc-core --lib` 117 项通过；
+  Python `test_segments`/`test_fillets`/`test_fully_decoded` 通过；插件已重编并 `plugin check` 通过。
+- 仍未完成：`测试座底座` 在当前搜索下仍会在 300 s 内超时，卡在 `阵列`/`镜向` 的
+  **种子特征集合**枚举（目前是按前置特征后缀集合 × 方向暴力试）。下一步需要从记录解码
+  阵列/镜向的种子特征列表，或优化搜索顺序/剪枝，才能让这类 26 特征零件自动重建成功。
+
+### 续 6.4 一并提交的既有改动
+
+- `9d36d12` 同时包含此前工作区未提交的改动：`HostEvaluator`/`CliEvaluator` 的
+  已暂存设计 edges 缓存（`verify::design_key`）、`NO_SOLID_CLASSES` 增加 `suObArray`
+  （尺寸数组只有显示/参数记录，不产生实体）。
+
+本轮改动文件：
+
+```text
+sw2sc/features.py
+sw2sc/sketchread.py
+sw2sc/fillets.py
+sw2sc/verify.py
+plugin/sw2sc-core/src/features/mod.rs
+plugin/sw2sc-core/src/features/read.rs
+plugin/sw2sc-core/src/features/sketch.rs
+plugin/sw2sc-core/src/fillets.rs
+plugin/sw2sc-core/src/search.rs
+plugin/sw2sc-core/src/verify.rs
+plugin/sw2sc-core/src/cli.rs
+plugin/sw2sc-plugin/src/lib.rs
+tests/test_features.py
+tests/test_segments.py
+HANDOFF.md
+```
+
+---
+
+## 0.1 2026-12-15 续 3：孔向导（Hole Wizard）本地化尺寸、漂移的类 tag 与空消息（上模板.SLDPRT）
 
 ## 0. 2026-12-15 续 3：孔向导（Hole Wizard）本地化尺寸、漂移的类 tag 与空消息（上模板.SLDPRT）
 
