@@ -426,6 +426,177 @@ def same_shape_by_faces(cli: str, reference_path: str, candidate_path: str) -> b
     return True
 
 
+def _pattern_placements(pat: dict) -> list[tuple] | None:
+    """The translations a rectangular pattern puts its seed features at (the base position
+    included); None for a pattern this expansion does not handle."""
+    if not isinstance(pat, dict) or pat.get("type") != "rectangular":
+        return None
+
+    def num(value, default=0.0):
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return default
+
+    def vec(value):
+        return [num(x) for x in value] if isinstance(value, list) and len(value) == 3 else None
+
+    dir1, dir2 = vec(pat.get("dir1")), vec(pat.get("dir2"))
+    n1, n2 = int(round(num(pat.get("count1"), 1))), int(round(num(pat.get("count2"), 1)))
+    s1, s2 = num(pat.get("spacing1")), num(pat.get("spacing2"))
+    if dir1 is None or n1 < 1 or n2 < 1 or (n2 > 1 and dir2 is None):
+        return None
+    out = []
+    for i in range(n1):
+        for j in range(n2):
+            out.append(tuple(i * s1 * dir1[k] + j * s2 * (dir2[k] if dir2 else 0.0) for k in range(3)))
+    return out
+
+
+def expand_pattern_blends(design: dict, cli: str, tmp: str) -> dict | None:
+    """Replace the chamfer and fillet copies SolidCraft's pattern makes with explicit blend
+    features at the patterned edges.
+
+    SolidCraft marks the blend faces a pattern generates with ``exact: false`` (its
+    ``model.faces`` gives no exact analytic surface for them), and the host's face check rejects
+    any face that is not exact even when its surface, area and centre match. The seed features
+    still make the surrounding geometry, so leave the blends out of each pattern and apply the
+    same chamfer/fillet to the edges the pattern now leaves at every copy position. Returns a
+    new design, or None when there is nothing to expand (or the pattern cannot be handled)."""
+    import copy
+    from . import fillets
+
+    feats = design.get("features")
+    if not isinstance(feats, list):
+        return None
+    by_id = {f.get("id"): f for f in feats if isinstance(f, dict)}
+
+    def is_blend(f):
+        return isinstance(f, dict) and f.get("type") in ("fillet", "chamfer")
+
+    effects: dict = {}
+    for f in feats:
+        if not isinstance(f, dict) or f.get("type") != "pattern":
+            continue
+        pid = f.get("id")
+        placements = _pattern_placements(f.get("pattern") or {})
+        seeds = [s for s in (f.get("features") or []) if s in by_id]
+        if placements is None:
+            effects[pid] = None
+            continue
+        eff: dict = {}
+        ok = True
+        for s in seeds:
+            sf = by_id[s]
+            if sf.get("type") == "pattern":
+                src = effects.get(s)
+                if src is None:
+                    ok = False
+                    break
+                for g, gs in src.items():
+                    target = eff.setdefault(g, set())
+                    for o in gs:
+                        for off in placements:
+                            target.add((o[0] + off[0], o[1] + off[1], o[2] + off[2]))
+            else:
+                eff.setdefault(s, set()).update(placements)
+        effects[pid] = eff if ok else None
+
+    # A pattern this expansion cannot read may copy a blend: leave the whole design alone.
+    for f in feats:
+        if not isinstance(f, dict) or f.get("type") != "pattern" or effects.get(f.get("id")) is not None:
+            continue
+        stack = list(f.get("features") or [])
+        seen = set()
+        while stack:
+            s = stack.pop()
+            if s in seen:
+                continue
+            seen.add(s)
+            sf = by_id.get(s)
+            if not isinstance(sf, dict):
+                continue
+            if is_blend(sf):
+                return None
+            if sf.get("type") == "pattern":
+                stack.extend(sf.get("features") or [])
+
+    instances: dict = {}
+    for eff in effects.values():
+        if not eff:
+            continue
+        for g, offsets in eff.items():
+            if is_blend(by_id.get(g)):
+                inst = instances.setdefault(g, set())
+                inst.add((0.0, 0.0, 0.0))
+                inst.update(offsets)
+    if not any(any(abs(c) > 1e-9 for c in off) for offs in instances.values() for off in offs):
+        return None
+
+    new = copy.deepcopy(design)
+    nf = new["features"]
+    for f in nf:
+        if isinstance(f, dict) and f.get("type") == "pattern":
+            f["features"] = [s for s in (f.get("features") or [])
+                             if not is_blend(by_id.get(s))]
+    empty = {f.get("id") for f in nf
+             if isinstance(f, dict) and f.get("type") == "pattern" and not f.get("features")}
+    if empty:
+        nf[:] = [f for f in nf if f.get("id") not in empty]
+        for f in nf:
+            if isinstance(f, dict) and f.get("type") == "pattern":
+                f["features"] = [s for s in (f.get("features") or []) if s not in empty]
+    nby = {f.get("id"): f for f in nf if isinstance(f, dict)}
+
+    raw: list = []
+    if fillets.body_edges(copy.deepcopy(new), cli, tmp, raw) is None or not raw:
+        return None
+    points = [(mid, name) for mid, name in raw
+              if isinstance(mid, (list, tuple)) and len(mid) == 3]
+    tolerance2 = 1e-8
+
+    def nearest(target):
+        best = best2 = None
+        for mid, name in points:
+            d2 = sum((float(mid[k]) - target[k]) ** 2 for k in range(3))
+            if best2 is None or d2 < best2:
+                best, best2 = (mid, name), d2
+        return best if best is not None and best2 <= tolerance2 else None
+
+    nid = int(new.get("next_id") or (max([f.get("id", 0) for f in nf] or [0]) + 1))
+    used_names = {f.get("name") for f in nf if isinstance(f, dict)}
+    for fid, offsets in sorted(instances.items(), key=lambda kv: str(kv[0])):
+        blend = nby.get(fid)
+        edges = blend.get("edges") if isinstance(blend, dict) else None
+        if not isinstance(edges, list) or not edges:
+            return None
+        for off in sorted(offsets):
+            if all(abs(c) <= 1e-9 for c in off):
+                continue
+            new_edges, new_names = [], []
+            for mid in edges:
+                target = [float(mid[k]) + off[k] for k in range(3)]
+                got = nearest(target)
+                if got is None:
+                    return None
+                new_edges.append(list(got[0]))
+                new_names.append(got[1])
+            copyf = copy.deepcopy(blend)
+            copyf["id"] = nid
+            base_name = str(blend.get("name") or blend.get("type") or "blend")
+            name = f"{base_name} (copy {sum(1 for x in nf if str(x.get('name', '')).startswith(base_name + ' (copy ')) + 1})"
+            while name in used_names:
+                name += "'"
+            used_names.add(name)
+            copyf["name"] = name
+            copyf["edges"] = new_edges
+            copyf["edge_names"] = new_names
+            nf.append(copyf)
+            nid += 1
+    new["next_id"] = max(nid, int(new.get("next_id") or 1))
+    return new
+
+
 def same_shape(cli: str, reference_path: str, candidate_path: str) -> bool:
     """Metric agreement, then two-way differences or exact face evidence if a boolean is unavailable."""
     reference = _raw_eval(cli, reference_path)
@@ -462,6 +633,24 @@ def _judge(cli: str, path: str, ref: dict) -> bool:
         if not LAST.get("eval") or _gap(r, LAST["ref"]) < _gap(LAST["eval"], LAST["ref"]):
             LAST["eval"] = r
     return same(r, ref)
+
+
+def _accept_candidate(cli: str, path: str, ref: dict, ref_path: str, d: dict, tmp: str) -> dict | None:
+    """A candidate that measures as the reference, expanded so its patterned blend faces carry
+    exact geometry when SolidCraft's face check asks for it; None when it does not measure up."""
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(d, fh)
+    if not (_judge(cli, path, ref) and same_shape(cli, ref_path, path)):
+        return None
+    expanded = expand_pattern_blends(d, cli, tmp)
+    if expanded is not None:
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(expanded, fh)
+        if same_shape(cli, ref_path, path) and same_shape_by_faces(cli, ref_path, path):
+            return expanded
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(d, fh)
+    return d
 
 
 def mismatch_signature(ours: dict | None, ref: dict | None) -> str:
@@ -650,10 +839,9 @@ def _search(name, feats, extr, revs, sk_list, options, rev_opts, path, cli, ref,
                     # fillet or chamfer on the edges that fit (one pass, not every combination)
                     reach = [-1]
                     for d in _sequential(name, feats, dict(choices), planes, constraints, cli, os.path.dirname(path), ref, reach, dead):
-                        with open(path, "w", encoding="utf-8") as fh:
-                            json.dump(d, fh)
-                        if _judge(cli, path, ref) and same_shape(cli, ref_path, path):
-                            return d
+                        accepted = _accept_candidate(cli, path, ref, ref_path, d, os.path.dirname(path))
+                        if accepted is not None:
+                            return accepted
                         tries += 1
                         if tries > MAX_TRIES:
                             return None
@@ -662,10 +850,9 @@ def _search(name, feats, extr, revs, sk_list, options, rev_opts, path, cli, ref,
                         stuck.append((key[1:], tuple((j, pc[j]) for j, f in enumerate(sk_list) if f.name in before)))
                     continue
                 for d in _with_fillets(name, feats, choices, planes, constraints, cli, os.path.dirname(path), {}):
-                    with open(path, "w", encoding="utf-8") as fh:
-                        json.dump(d, fh)
-                    if _judge(cli, path, ref) and same_shape(cli, ref_path, path):
-                        return d
+                    accepted = _accept_candidate(cli, path, ref, ref_path, d, os.path.dirname(path))
+                    if accepted is not None:
+                        return accepted
                     tries += 1
                     if tries > MAX_TRIES:
                         return None
@@ -810,12 +997,25 @@ def _freeze(v):
 def _prefix_state(order, i, constraints, relax, choices, picked, planes):
     """Everything made before step `i` that decides what the next feature can do."""
     before = order[:i]
+    upto = order[:i + 1]
     names = {f.name for f in before}
+    names_now = {f.name for f in upto}
+    # The sketch plane (and an arc's chosen centre) of the feature at step `i` is part of what
+    # that step can try, so it belongs to the state too; otherwise a plane choice that failed
+    # once would hide the same feature's other plane choice in a later outer pass.
+    sketches = []
+    for f in upto:
+        for attr in ("profile", "path"):
+            n = getattr(f, attr, None)
+            if isinstance(n, str) and n not in sketches:
+                sketches.append(n)
+    arc_names = {"arcs:" + n for n in sketches}
     return (i, constraints, bool(relax),
-            tuple(sorted((k, _freeze(v)) for k, v in choices.items() if k in names)),
+            tuple(sorted((k, _freeze(v)) for k, v in choices.items()
+                         if k in names_now or k in arc_names)),
             tuple(sorted((k, _freeze(v)) for k, v in picked.items()
-                         if (k.rpartition(":")[2] or k) in names)),
-            tuple((planes or {}).get(f.name, 0) for f in before if f.kind == "sketch"))
+                         if (k.rpartition(":")[2] or k) in names_now)),
+            tuple((planes or {}).get(n, 0) for n in sketches))
 
 
 def _evaluate_design(cli: str, d: dict, tmp: str):
@@ -1084,10 +1284,14 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             # sign): the other turn puts its tool on the plane's other side
             frames = [False, True] if f.kind == "cut" and not first and f.profile else [False]
             unchanged = None
+            # Try an extrude from its recorded plane for every direction before the inferred
+            # start offsets (a sketch plane read through the origin may sit on a face of the
+            # body): a start offset can yield the same volume and area from the wrong place.
             for opt, op, to, side, sp, st, dr, fl, fr in ((o, p, t, sd, s_, s2, d2, fs, fr) for fr in frames for fs in flips for sd in sides for t in tos for p in ops
+                                                  for s2 in [None] + starts
                                                   for o in (("symmetric",) if f.mid_plane else ("positive", "negative", "symmetric"))
                                                   for s_ in ([None] + ([spans[o]] if o in spans and spans[o] > 1e-6 else []))
-                                                  for s2 in [None] + starts for d2 in drops):
+                                                  for d2 in drops):
                 if fl and (to is not None or dr is not None):
                     continue
                 if to is not None and (opt == "symmetric" or sp is not None):

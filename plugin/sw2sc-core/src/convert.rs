@@ -225,7 +225,8 @@ pub fn convert_part(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evalu
 pub fn renumbered_features(built: &Value, base_id: i64) -> Vec<Value> {
     let bf = built["features"].as_array().cloned().unwrap_or_default();
     let remap: HashMap<i64, i64> = bf.iter().enumerate().map(|(i, f)| (f["id"].as_i64().unwrap_or(0), base_id + i as i64)).collect();
-    let fref = regex::Regex::new(r"F(\d+):").unwrap();
+            let fref = regex::Regex::new(r"F(\d+):").unwrap();
+            let fpat = regex::Regex::new(r"@F(\d+)\.").unwrap();
     let mut feats_out = Vec::new();
     for f in &bf {
         let mut g = f.clone();
@@ -242,9 +243,13 @@ pub fn renumbered_features(built: &Value, base_id: i64) -> Vec<Value> {
                 .iter()
                 .map(|n| {
                     let n = n.as_str().unwrap_or("");
-                    json!(fref.replace_all(n, |c: &regex::Captures| {
+                    let n = fref.replace_all(n, |c: &regex::Captures| {
                         let id: i64 = c[1].parse().unwrap_or(0);
                         format!("F{}:", remap.get(&id).copied().unwrap_or(id))
+                    }).into_owned();
+                    json!(fpat.replace_all(&n, |c: &regex::Captures| {
+                        let id: i64 = c[1].parse().unwrap_or(0);
+                        format!("@F{}.", remap.get(&id).copied().unwrap_or(id))
                     }).into_owned())
                 })
                 .collect();
@@ -1416,10 +1421,13 @@ mod tests {
             {"id": 2, "name": "Boss-Extrude1", "type": "extrude", "sketch": 1},
             {"id": 3, "name": "Mirror1", "type": "mirror", "features": [2]},
             {"id": 4, "name": "FIX_1", "type": "pattern", "features": [2, 3]},
+            {"id": 5, "name": "Chamfer1", "type": "chamfer",
+             "edge_names": ["F2:top@F4.1|F2:side:l1@F3.2"]},
         ]});
         let out = renumbered_features(&built, 4);
         assert_eq!(out[1]["sketch"], json!(4));
         assert_eq!(out[2]["features"], json!([5]));
         assert_eq!(out[3]["features"], json!([5, 6]));
+        assert_eq!(out[4]["edge_names"], json!(["F5:top@F7.1|F5:side:l1@F6.2"]));
     }
 }

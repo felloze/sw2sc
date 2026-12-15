@@ -696,8 +696,10 @@ def _renumbered_features(built: dict, base: int, cid) -> list:
             g["points"] = dict(g["points"], sketch=remap[g["points"]["sketch"]])   # a hole's sketch
         if g.get("edge_names"):   # a fillet's edges are named after the features that made them
             import re as _re
-            g["edge_names"] = [_re.sub(r"F(\d+):", lambda m: f"F{remap.get(int(m.group(1)), int(m.group(1)))}:", n)
-                               for n in g["edge_names"]]
+            g["edge_names"] = [
+                _re.sub(r"@F(\d+)\.", lambda m: f"@F{remap.get(int(m.group(1)), int(m.group(1)))}.", _re.sub(
+                    r"F(\d+):", lambda m: f"F{remap.get(int(m.group(1)), int(m.group(1)))}:", n))
+                for n in g["edge_names"]]
         if isinstance(g.get("features"), list):   # a mirror's or pattern's features are feature ids
             g["features"] = [remap.get(x, x) if isinstance(x, int) else x for x in g["features"]]
         if cid is not None:

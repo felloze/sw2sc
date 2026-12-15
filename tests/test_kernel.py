@@ -67,6 +67,15 @@ class PrefixStateTests(unittest.TestCase):
             order, 2, True, False, choices, dict(picked, **{"face:B1": {"point": [4.0, 2.0, 3.0]}}), planes))
         self.assertNotEqual(state, verify._prefix_state(order, 2, True, True, choices, picked, planes))
 
+    def test_the_current_features_sketch_plane_is_part_of_the_state(self):
+        from types import SimpleNamespace
+        order = [SimpleNamespace(name="B1", kind="boss", profile="S1", path=None),
+                 SimpleNamespace(name="B2", kind="boss", profile="S2", path=None)]
+        state = verify._prefix_state(order, 0, True, False, {}, {}, {"S1": 0, "S2": 0})
+        self.assertNotEqual(state, verify._prefix_state(order, 0, True, False, {}, {}, {"S1": 1, "S2": 0}))
+        # The sketch of a feature still to come is not part of what can be built yet.
+        self.assertEqual(state, verify._prefix_state(order, 0, True, False, {}, {}, {"S1": 0, "S2": 1}))
+
 
 class CheckoutTests(unittest.TestCase):
     def checkout(self):

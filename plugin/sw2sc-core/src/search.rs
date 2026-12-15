@@ -101,21 +101,33 @@ fn k6(x: Option<f64>) -> i64 {
 /// do. The planes alone are not enough — the choices made for earlier extrudes, fillets and faces
 /// change the body too.
 fn prefix_state(ctx: &Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks) -> String {
-    let before: HashSet<&str> = sh.order[..i].iter().map(|f| f.name.as_str()).collect();
+    let upto = &sh.order[..(i + 1).min(sh.order.len())];
+    let names_now: HashSet<&str> = upto.iter().map(|f| f.name.as_str()).collect();
+    // The sketch plane (and an arc's chosen centre) of the feature at step `i` is part of what
+    // that step can try, so it belongs to the state too; otherwise a plane choice that failed
+    // once would hide the same feature's other plane choice in a later outer pass.
+    let mut sketches: Vec<&str> = Vec::new();
+    for f in upto {
+        for n in [f.profile.as_deref(), f.path.as_deref()].into_iter().flatten() {
+            if !sketches.contains(&n) {
+                sketches.push(n);
+            }
+        }
+    }
     let mut cs: Vec<(&str, &Value)> = choices.iter()
-        .filter(|(k, _)| before.contains(k.as_str()))
+        .filter(|(k, _)| names_now.contains(k.as_str())
+            || sketches.iter().any(|n| **k == format!("arcs:{n}")))
         .map(|(k, v)| (k.as_str(), v))
         .collect();
     cs.sort_by_key(|(k, _)| *k);
     fn name_of(k: &str) -> &str { k.rsplit_once(':').map_or(k, |(_, n)| n) }
     let mut ps: Vec<(&str, &Value)> = picks.v.iter()
-        .filter(|(k, _)| before.contains(name_of(k)))
+        .filter(|(k, _)| names_now.contains(name_of(k)))
         .map(|(k, v)| (k.as_str(), v))
         .collect();
     ps.sort_by_key(|(k, _)| *k);
-    let planes: Vec<(&str, usize)> = sh.order[..i].iter()
-        .filter(|f| f.kind == "sketch")
-        .map(|f| (f.name.as_str(), ctx.planes.get(&f.name).copied().unwrap_or(0)))
+    let planes: Vec<(&str, usize)> = sketches.iter()
+        .map(|n| (*n, ctx.planes.get(*n).copied().unwrap_or(0)))
         .collect();
     serde_json::to_string(&json!({"i": i, "constraints": ctx.constraints, "relax": ctx.relax_box,
                                   "choices": cs, "picks": ps, "planes": planes})).unwrap_or_default()
@@ -174,7 +186,7 @@ impl Ctx<'_> {
     }
 
     /// Evaluate a candidate, remember how close it came, and say whether it matches.
-    fn judge(&mut self, d: &Value) -> bool {
+    fn judge(&mut self, d: &mut Value) -> bool {
         let r = self.eval_design(d);
         self.out.tries += 1;
         if let (Some(r), Some(rf)) = (&r, &self.rf) {
@@ -183,6 +195,16 @@ impl Ctx<'_> {
             }
         }
         if !same(r.as_ref(), self.rf.as_ref()) {
+            return false;
+        }
+        // SolidCraft's own patterns mark copied chamfer and fillet faces as non-exact, which the
+        // host's face check rejects; write those copies as explicit blends instead.
+        if let Some(expanded) = crate::pattern::expand_pattern_blends(d, self.ev) {
+            let re = self.eval_design(&expanded);
+            if same(re.as_ref(), self.rf.as_ref()) && self.ev.shape_matches(self.reference, &expanded) {
+                *d = expanded;
+                return true;
+            }
             return false;
         }
         self.ev.shape_matches(self.reference, d)
@@ -393,8 +415,8 @@ fn search(ctx: &mut Ctx) -> Option<Value> {
                     ctx.planes = sk_list.iter().zip(&pc).map(|(s, i)| (s.0.clone(), *i)).collect();
                     let mut found: Option<Value> = None;
                     let mut count = tries;
-                    let mut sink = |c: &mut Ctx, d: Value| -> bool {
-                        if c.judge(&d) {
+                    let mut sink = |c: &mut Ctx, mut d: Value| -> bool {
+                        if c.judge(&mut d) {
                             found = Some(d);
                             return true;
                         }
@@ -1003,17 +1025,19 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                 for side in &sides {
                     for to in &tos {
                         for op in &ops {
+                            // An extrude from its recorded plane is tried for every direction
+                            // before the inferred start offsets (a start offset can yield the
+                            // same volume and area from the wrong place).
+                            let start_choices = std::iter::once(None).chain(starts.iter().map(|s| Some(*s))).collect::<Vec<_>>();
+                            for st in start_choices {
                             for &opt in directions {
                                 let mut sps: Vec<Option<f64>> = vec![None];
                                 if let Some(&s) = spans.get(opt).filter(|s| **s > 1e-6) {
                                     sps.push(Some(s));
                                 }
-                                let combos: Vec<(Option<f64>, Option<f64>, Option<Vec<String>>)> = sps
-                                    .iter()
-                                    .flat_map(|sp| std::iter::once(None).chain(starts.iter().map(|s| Some(*s))).map(move |st| (*sp, st)))
-                                    .flat_map(|(sp, st)| drops.iter().map(move |dr| (sp, st, dr.clone())))
-                                    .collect();
-                                for (sp, st, dr) in combos {
+                                for sp in sps {
+                                for dr in &drops {
+                                    let dr = dr.clone();
                                     if fl && (to.is_some() || dr.is_some()) {
                                         continue;
                                     }
@@ -1079,6 +1103,8 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                                         return true;
                                     }
                                 }
+                                }
+                            }
                             }
                         }
                     }
@@ -1727,5 +1753,32 @@ mod tests {
         assert_eq!(a, prefix_state(&ctx, &sh, 2, &later, &picks.with("face:B2", json!([0.0]))));
         let changed = picks.with("face:B1", json!([4.0, 2.0, 3.0]));
         assert_ne!(a, prefix_state(&ctx, &sh, 2, &choices, &changed));
+    }
+
+    #[test]
+    fn prefix_state_includes_the_current_features_sketch_plane() {
+        let mut f1 = Feature::new("boss", "B1", 1, "moExtrusion_c");
+        f1.profile = Some("S1".into());
+        let mut f2 = Feature::new("boss", "B2", 2, "moExtrusion_c");
+        f2.profile = Some("S2".into());
+        let mut feats = vec![f1, f2];
+        let sh = Shared {
+            order: feats.clone(), adds: vec![], takes: vec![], first_scale: 2,
+            cut_after: vec![false; 2], add_after: vec![false; 2],
+        };
+        let mut ev = EvalAll;
+        let reference = json!({});
+        let mut ctx = Ctx {
+            name: "t".into(), feats: &mut feats,
+            planes: HashMap::from([("S1".to_string(), 0), ("S2".to_string(), 0)]),
+            constraints: true, ev: &mut ev, reference: &reference, rf: None, deadline: 0.0,
+            out: Outcome::default(), relax_box: false, box_blocked: false, reach: None,
+            evals: HashMap::new(), faces: HashMap::new(), dead: HashSet::new(),
+        };
+        let state = prefix_state(&ctx, &sh, 0, &Choices::new(), &Picks::new());
+        ctx.planes.insert("S1".into(), 1);
+        assert_ne!(state, prefix_state(&ctx, &sh, 0, &Choices::new(), &Picks::new()));
+        ctx.planes = HashMap::from([("S1".to_string(), 0), ("S2".to_string(), 1)]);
+        assert_eq!(state, prefix_state(&ctx, &sh, 0, &Choices::new(), &Picks::new()));
     }
 }

@@ -7,6 +7,61 @@
 
 ---
 
+## 0. 2026-12-15 继续
+
+- 实际在用的 G9KC 文件是 `C:\Users\Miao\Desktop\G9KC测试座.SLDPRT`（旧文档写的是另一台机器的
+  `C:\Users\qishu\...`）。这个文件的特征树只有 3 个凸台、4 个倒角，没有旧文档提到的
+  `凸台-拉伸4` / `倒角5`；SolidCraft 参考体积/面积为
+  `46124.357893 / 14783.343519`，旧文档的 `46048.7458 / 14816.1357` 和旧保存状态数字不属于这个版本。
+  后续继续用这份文件时，以实际读到的特征树和参考值为准。
+- 面级校验失败的根因不是面几何：手写完整设计（含 splitflip）的 351 个面与参考逐一匹配，但 SolidCraft
+  的 pattern 会把倒角/圆角副本面标成 `exact: false`，宿主面级校验因而不接受。新增
+  `sw2sc.verify.expand_pattern_blends` 与 Rust `pattern::expand_pattern_blends`：从 pattern seed
+  移除 chamfer/fillet，按各 pattern 实例平移找到副本边，再把显式 blend 特征追加到设计末尾。
+  展开后的 G9KC 设计 351 面全部 `exact: true`，Python 的布尔校验和
+  `same_shape_by_faces` 均通过。另修复 `_renumbered_features` / `renumbered_features` 对
+  `@F<id>.<n>` 形式 pattern 引用未重编号的问题。
+- 修复 `_prefix_state` / `prefix_state`：原状态不含当前特征草图的平面（和圆弧中心选择），
+  一个平面候选失败后，`dead` 状态会把同一特征的其他平面候选一起跳过。这正是只有一个拉伸的
+  `线圈.SLDPRT` 报告 `Tries: 0, Timed out: false, no build to compare` 的原因。修复后
+  Python 转换出完整 `草图1 + 凸台-拉伸1`，插件端到端约 2.6 s 并正式采用特征树。
+- `衔铁.SLDPRT`（只有拉伸和切除）失败的原因：`草图3` 的两个圆被点句柄读成了错误圆心/半径
+  （数据来自点句柄的歧义中心），`_read_sketch` 没有用草图自己的 full-circle 记录纠正。
+  按“不从保存实体取几何”的约定新增 `sw2sc.sketchread._circles_from_records` 与 Rust
+  `features::sketch::circles_from_records`：只在唯一一条草图记录圆经过该圆被读出的点时纠正。
+  同时修复 Python `_tol_tiers` 把最后的 0.05 mm 容差写成 `5e-2`（坐标单位是米，等于 50 mm）
+  的错误，并把拉伸的 start-offset 回退放在所有方向的普通拉伸之后，避免相同体积/面积但位置
+  错误的候选先被检查。现在 `衔铁` 的 Python 转换输出完整的 6 个特征，插件端到端约 1.5 s
+  并正式采用特征树。`轭铁.SLDPRT` 的 `草图7` 也出现同款错误圆读数，记录圆读到的是
+  `(8, 0.000475)` / `(17, 0.000475)`，值得后续回归该零件。
+- 验证：Python 定向测试 115 项通过（skipped 15）；Rust `cargo test --release -p sw2sc-core --lib`
+  107 项通过；
+  `solidcraft-cli plugin check plugin/sw2sc.zip` 0 error / 1 warning（memory 1024 MiB）。
+  G9KC 插件端到端在本轮搜索顺序调整前约 292 s 仍输出只有 1 个 import；`外壳.SLDPRT`
+  在本轮后续修复前 Python rebuild 约 356 s 超时（搜索大量耗在 `凸台-拉伸5` 的候选上），
+  两者在最终改动后尚未重新端到端验证。
+  下一步仍是优化搜索顺序/缓存，让复杂零件在预算内走到已经通过面级校验的展开设计。
+
+本轮改动文件：
+
+```text
+sw2sc/verify.py
+sw2sc/sketchread.py
+sw2sc/solidcraft.py
+sw2sc/design.py
+plugin/sw2sc-core/src/pattern.rs
+plugin/sw2sc-core/src/search.rs
+plugin/sw2sc-core/src/convert.rs
+plugin/sw2sc-core/src/features/sketch.rs
+plugin/sw2sc-core/src/lib.rs
+tests/test_kernel.py
+tests/test_verify_shape.py
+tests/test_converter.py
+tests/test_features.py
+```
+
+---
+
 ## 1. 交接摘要
 
 这个仓库做两件事：

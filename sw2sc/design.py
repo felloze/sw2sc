@@ -978,24 +978,12 @@ def _operand_resolves(sk: "Sketch", h: tuple) -> bool:
     return any(sk.srec_of.get((k, hid + c)) or sk.curve_of.get((k, hid + c)) for c in _curve_shifts(sk))
 
 
-# Relation kinds whose own checks are absolute distances (mm), so a looser tier means "the
-# file's point sits a hair off the line it names" and not "a different angle is acceptable":
-# horizontal/vertical (per-axis), coincident/point-on-curve/midpoint/intersection (point-line
-# distance), level/plumb (coordinate difference), equal (length/radius difference), concentric
-# (centre distance). The angle-semantics kinds (6 tangent, 7 parallel, 8 perpendicular, 11
-# symmetric, 27 collinear) keep the strict tiers: measured corpus-wide their residuals are large
-# (parallel's median is 0.5 mm) or the check is relative (a 0.05 tier would wave through 3 deg).
-_LOOSE_TOL_KINDS = (4, 5, 9, 12, 13, 14, 25, 26, 28, 56, 57)
-
-
 def _tol_tiers(kind: int) -> tuple:
     """The tolerance tiers a relation kind is read at, strictest first: the file's own numbers
-    exactly, a polishing tier, then - only for the absolute-distance kinds and only when nothing
-    holds tighter - 0.05 mm. Measured (out/reldiag-corpus-after.json): the geometry drops that
-    survive the strict tiers have residuals quantised at 0.0175/0.02/0.04 mm on sketches whose
-    features are 0.03 mm - the file's own point genuinely sits that far off the curve it names,
-    and the relation is the file's assertion either way; the rebuild check gates the solid."""
-    return (1e-9, 5e-5, 5e-2) if kind in _LOOSE_TOL_KINDS else (1e-9, 5e-5)
+    exactly, then 0.05 mm (sketch coordinates are in metres). A looser metric tier would let a
+    shifted curve numbering satisfy any horizontal/vertical relation and distort the sketch; the
+    rebuild check gates the solid."""
+    return (1e-9, 5e-5)
 
 
 def _unique_reading(sk: "Sketch", index: dict, curves: list, kind: int, group: list,
@@ -1484,8 +1472,8 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                                 "sketch": {"constraints": [], "curves": curves, "points": pts,
                                            "counters": {"a": 0, "c": 0, "k": 0, "l": len(curves)}}})
                     nid += 1
-                    name = f.name if len(groups) == 1 else f"{f.name} ({gi + 1})"
-                    out.append({"id": nid, "name": name, "type": "extrude", "sketch": nid - 1,
+                    written_name = f.name if len(groups) == 1 else f"{f.name} ({gi + 1})"
+                    out.append({"id": nid, "name": written_name, "type": "extrude", "sketch": nid - 1,
                                 "suppressed": False, "operation": "join",
                                 "profiles": {"type": "curves", "loops": loops},
                                 "extent": {"convention": "total_distance", "direction": "positive",

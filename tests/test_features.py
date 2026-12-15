@@ -257,6 +257,15 @@ class SavedSketchGeometryTests(unittest.TestCase):
         features._correct_sketch_from_saved(sk, [edge])
         self.assertEqual(sk.circles, [(2, 0.002)])
 
+    def test_circle_record_corrects_a_centre_the_point_handles_read_wrongly(self):
+        from sw2sc import sketchread
+        sk = sketch({1: (0, 0), 2: (10, 0), 3: (0, 5), 4: (7, 5)})
+        wrong_radius = math.hypot(0.010, 0.005)
+        sk.circles = [(3, wrong_radius)]
+        sk.srec_geom = {("arc", 1): (2, 2, 1), ("arc", 2): (4, 4, 3)}
+        sketchread._circles_from_records(sk)
+        self.assertEqual(sk.circles, [(1, 0.010)])
+
     def test_contour_selection_filters_geometry_and_its_relations(self):
         sk = sketch({1: (0, 0), 2: (10, 0), 3: (10, 10), 4: (0, 10), 5: (5, 5), 6: (7, 5)},
                     lines=[(1, 2), (2, 3), (3, 4), (4, 1)])

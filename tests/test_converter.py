@@ -45,11 +45,14 @@ class TransformTests(unittest.TestCase):
             {"id": 2, "name": "Boss-Extrude1", "type": "extrude", "sketch": 1},
             {"id": 3, "name": "Mirror1", "type": "mirror", "features": [2]},
             {"id": 4, "name": "FIX_1", "type": "pattern", "features": [2, 3]},
+            {"id": 5, "name": "Chamfer1", "type": "chamfer",
+             "edge_names": ["F2:top@F4.1|F2:side:l1@F3.2"]},
         ]}
         out = solidcraft._renumbered_features(built, 4, 1)
         self.assertEqual(out[1]["sketch"], 4)
         self.assertEqual(out[2]["features"], [5])
         self.assertEqual(out[3]["features"], [5, 6])
+        self.assertEqual(out[4]["edge_names"], ["F5:top@F7.1|F5:side:l1@F6.2"])
 
 
 class LinkContractTests(unittest.TestCase):

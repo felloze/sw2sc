@@ -89,6 +89,77 @@ class ShapeDifferenceTests(unittest.TestCase):
         self.assertTrue(verify._geometry_close(verify._canonical_face(cone),
                                                verify._canonical_face(cone2), "", 10.0))
 
+    def test_pattern_blend_copies_become_explicit_blends(self):
+        design = {
+            "format": "solidcraft/55", "name": "Part", "units": "mm", "params": [],
+            "features": [
+                {"id": 1, "name": "Box", "type": "extrude", "suppressed": False},
+                {"id": 2, "name": "Chamfer1", "type": "chamfer", "suppressed": False,
+                 "edges": [[0.0, 0.0, 0.0]], "edge_names": ["F1:top|F1:side:l1"],
+                 "distance": "1.0", "angle": "30 deg"},
+                {"id": 3, "name": "Pattern1", "type": "pattern", "suppressed": False,
+                 "features": [1, 2],
+                 "pattern": {"type": "rectangular", "dir1": [1, 0, 0], "count1": "2", "spacing1": "10"}},
+            ],
+            "next_id": 4,
+        }
+
+        def fake_edges(d, _cli, _tmp, raw=None, full=None):
+            self.assertEqual(d["features"][2]["features"], [1])
+            raw.append(([10.0, 0.0, 0.0], "F9:top|F9:side:l1"))
+            return []
+
+        with mock.patch("sw2sc.fillets.body_edges", side_effect=fake_edges):
+            expanded = verify.expand_pattern_blends(design, "cli", "tmp")
+        self.assertIsNotNone(expanded)
+        self.assertEqual(expanded["features"][2]["features"], [1])
+        blends = [f for f in expanded["features"] if f["type"] == "chamfer"]
+        self.assertEqual(len(blends), 2)
+        copy = blends[1]
+        self.assertEqual(copy["edges"], [[10.0, 0.0, 0.0]])
+        self.assertEqual(copy["edge_names"], ["F9:top|F9:side:l1"])
+        self.assertEqual(copy["distance"], "1.0")
+        self.assertEqual(copy["angle"], "30 deg")
+        self.assertEqual(expanded["next_id"], 5)
+        self.assertEqual(len(design["features"]), 3)
+
+    def test_pattern_blend_expansion_handles_nested_patterns(self):
+        design = {
+            "format": "solidcraft/55", "name": "Part", "units": "mm", "params": [],
+            "features": [
+                {"id": 1, "name": "Box", "type": "extrude", "suppressed": False},
+                {"id": 2, "name": "Chamfer1", "type": "chamfer", "suppressed": False,
+                 "edges": [[0.0, 0.0, 0.0]], "edge_names": ["e0"], "distance": "1.0"},
+                {"id": 3, "name": "Pattern1", "type": "pattern", "suppressed": False,
+                 "features": [1, 2],
+                 "pattern": {"type": "rectangular", "dir1": [0, 0, 1], "count1": "2", "spacing1": "7"}},
+                {"id": 4, "name": "Pattern2", "type": "pattern", "suppressed": False,
+                 "features": [1, 2, 3],
+                 "pattern": {"type": "rectangular", "dir1": [0, 0, 1], "count1": "2", "spacing1": "20"}},
+            ],
+            "next_id": 5,
+        }
+
+        def fake_edges(d, _cli, _tmp, raw=None, full=None):
+            self.assertEqual(d["features"][2]["features"], [1])
+            self.assertEqual(d["features"][3]["features"], [1, 3])
+            for z in (7.0, 20.0, 27.0):
+                raw.append(([0.0, 0.0, z], f"ez{z:g}"))
+            return []
+
+        with mock.patch("sw2sc.fillets.body_edges", side_effect=fake_edges):
+            expanded = verify.expand_pattern_blends(design, "cli", "tmp")
+        self.assertIsNotNone(expanded)
+        copies = sorted(tuple(f["edges"][0]) for f in expanded["features"] if f["type"] == "chamfer")[1:]
+        self.assertEqual(copies, [(0.0, 0.0, 7.0), (0.0, 0.0, 20.0), (0.0, 0.0, 27.0)])
+
+    def test_pattern_placements_rejects_unknown_patterns(self):
+        self.assertIsNone(verify._pattern_placements({"type": "circular", "count": "4"}))
+        self.assertEqual(
+            verify._pattern_placements({"type": "rectangular", "dir1": [1, 0, 0], "count1": "2",
+                                         "spacing1": "5", "dir2": [0, 0, 1], "count2": "2", "spacing2": "3"}),
+            [(0.0, 0.0, 0.0), (0.0, 0.0, 3.0), (5.0, 0.0, 0.0), (5.0, 0.0, 3.0)])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -343,10 +343,11 @@ fn read_sketch_once(
                 }
             }
         }
-        sk.srec_geom = srec_geom;
+    sk.srec_geom = srec_geom;
     }
     read_segments(b, sk, s, e, &partial, old);
     curves_from_records(b, sk, s, e);
+    circles_from_records(sk);
     let raw_points: Vec<(u32, f64, f64)> = entities(b, s, e).iter().filter_map(|x| {
         if let Ent::P(pid, x, y, true) = x {
             (*pid != 0xFFFF_FFFF).then_some((*pid, *x, *y))
@@ -2363,6 +2364,58 @@ fn curves_from_records(b: &[u8], sk: &mut Sketch, s: usize, e: usize) {
     sk.dropped.extend(dropped);
 }
 
+/// Correct a circle the point handles read with the wrong centre from the sketch's own
+/// full-circle records (port of `sketchread._circles_from_records`). A record names the circle's
+/// point, its coincident end and its centre; a circle changes only when exactly one record circle
+/// passes through the point it was read through, so an ambiguous reading is left alone.
+fn circles_from_records(sk: &mut Sketch) {
+    if sk.circles.is_empty() || sk.srec_geom.is_empty() {
+        return;
+    }
+    let mut records: Vec<(u32, f64)> = Vec::new();
+    for ((kind, _cid), &(pa, pc, pk)) in &sk.srec_geom {
+        if kind != "arc" || pa != pc {
+            continue;
+        }
+        let Some(pk) = pk else { continue };
+        let (Some(&p), Some(&c)) = (sk.points.get(&pa), sk.points.get(&pk)) else { continue };
+        let r = (p.0 - c.0).hypot(p.1 - c.1);
+        if r < TOL {
+            continue;
+        }
+        if !records.iter().any(|&(q, rr)| q == pk && (r - rr).abs() <= 1e-9) {
+            records.push((pk, r));
+        }
+    }
+    let circles = sk.circles.clone();
+    for (n, (ctr, radius)) in circles.into_iter().enumerate() {
+        let Some(&center) = sk.points.get(&ctr) else { continue };
+        let through: Vec<u32> = sk.points.iter()
+            .filter(|(&pid, &p)| pid != ctr && ((p.0 - center.0).hypot(p.1 - center.1) - radius).abs() <= 1e-9)
+            .map(|(&pid, _)| pid)
+            .collect();
+        if through.is_empty() {
+            continue;
+        }
+        let mut matches: Vec<(u32, f64)> = Vec::new();
+        for &(pk, r) in &records {
+            let Some(&c) = sk.points.get(&pk) else { continue };
+            if through.iter().any(|&tp| {
+                let p = sk.points[&tp];
+                ((p.0 - c.0).hypot(p.1 - c.1) - r).abs() <= 1e-6
+            }) && !matches.iter().any(|&(q, rr)| q == pk && (rr - r).abs() <= 1e-9) {
+                matches.push((pk, r));
+            }
+        }
+        if matches.len() == 1 {
+            let (pk, r) = matches[0];
+            if pk != ctr || (r - radius).abs() > 1e-9 {
+                sk.circles[n] = (pk, r);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2779,6 +2832,17 @@ mod tests {
         assert_eq!(sk.curve_of.into_iter().collect::<Vec<_>>(), [(("line".into(), 1), "l1".into())]);
         assert_eq!(sk.lines, [(1, 2)]);
         assert!(sk.construction.is_empty());
+    }
+
+    #[test]
+    fn circle_record_corrects_a_centre_the_point_handles_read_wrongly() {
+        let mut sk = Sketch::new("S", 0);
+        sk.points.extend([(1, (0.0, 0.0)), (2, (0.010, 0.0)), (3, (0.0, 0.005)), (4, (0.007, 0.005))]);
+        sk.circles = vec![(3, (0.010f64).hypot(0.005))];
+        sk.srec_geom.insert(("arc".into(), 1), (2, 2, Some(1)));
+        sk.srec_geom.insert(("arc".into(), 2), (4, 4, Some(3)));
+        circles_from_records(&mut sk);
+        assert_eq!(sk.circles, vec![(1, 0.010)]);
     }
 }
 

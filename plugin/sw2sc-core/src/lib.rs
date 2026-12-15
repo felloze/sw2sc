@@ -12,6 +12,7 @@ pub mod features;
 pub mod pyfmt;
 pub mod verify;
 pub mod fillets;
+pub mod pattern;
 pub mod search;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod cli;

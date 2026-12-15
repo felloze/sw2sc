@@ -347,6 +347,7 @@ def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned:
     sk.srec_geom = srec_geom
     _read_segments(b, sk, s, e, partial, old)
     _curves_from_records(b, sk, s, e)
+    _circles_from_records(sk)
     raw_points = [x for x in _entities(b, s, e) if x[0] == "P" and x[4] and x[1] != 0xFFFFFFFF]
     for _t, pid, x, y, _located in raw_points:
         if pid not in sk.points:
@@ -1090,6 +1091,43 @@ def _curves_from_records(b: bytes, sk: Sketch, s: int, e: int) -> None:
     sk.construction, sk.curve_of = cons, curve_of
     sk.problems = [pr for pr in sk.problems if pr not in bad]
     sk.dropped.extend(dropped)
+
+
+def _circles_from_records(sk: Sketch) -> None:
+    """Correct a circle the point handles read with the wrong centre from the sketch's own
+    full-circle records. The record names the circle's point, its coincident end and its centre;
+    a circle is changed only when exactly one record circle passes through the point it was read
+    through, so an ambiguous reading is left for the rebuild check to report."""
+    P = sk.points
+    if not sk.circles or not sk.srec_geom:
+        return
+    records: list = []
+    for (kind, _cid), geom in sk.srec_geom.items():
+        if kind != "arc":
+            continue
+        pa, pc, pk = geom
+        if pa != pc or pk is None or pa not in P or pk not in P:
+            continue
+        r = math.dist(P[pa], P[pk])
+        if r < TOL:
+            continue
+        if not any(p == pk and abs(r - rr) <= 1e-9 for p, rr in records):
+            records.append((pk, r))
+    for n, (ctr, radius) in enumerate(list(sk.circles)):
+        if ctr not in P:
+            continue
+        through = [pid for pid, p in P.items()
+                   if pid != ctr and abs(math.dist(p, P[ctr]) - radius) <= 1e-9]
+        if not through:
+            continue
+        matches = {}
+        for pk, r in records:
+            if any(abs(math.dist(P[tp], P[pk]) - r) <= 1e-6 for tp in through):
+                matches[(pk, round(r, 12))] = (pk, r)
+        if len(matches) == 1:
+            pk, r = next(iter(matches.values()))
+            if pk != ctr or abs(r - radius) > 1e-9:
+                sk.circles[n] = (pk, r)
 
 
 _SEGMENT = re.compile(rb"\xff\xff\x1f\x00", re.S)
